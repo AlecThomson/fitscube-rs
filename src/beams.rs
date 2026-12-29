@@ -1,7 +1,8 @@
 //! Restoring beams, and the CASA `BEAMS` table that holds them when they vary
 //! across the cube.
-use fitsio::FitsFile;
-use fitsio::tables::{ColumnDataType, ColumnDescription};
+use fitsio_pure::compat::errors::Error;
+use fitsio_pure::compat::tables::{ColumnDataType, ColumnDescription};
+use fitsio_pure::compat::{FitsFile, sys};
 
 use crate::checks::InputHeader;
 use crate::error::{FitsCubeError, Result};
@@ -164,12 +165,10 @@ pub fn write_beam_table(fptr: &mut FitsFile, beams: &[Beam], stokes_idx: &[i32])
 }
 
 /// The beams in the `BEAMS` table of an open file, or `None` if it has none.
-pub fn read_beam_table(fptr: &mut FitsFile) -> Result<Option<Vec<Beam>>> {
+pub fn read_beam_table(fptr: &FitsFile) -> Result<Option<Vec<Beam>>> {
     let hdu = match fptr.hdu("BEAMS") {
         Ok(hdu) => hdu,
-        Err(fitsio::errors::Error::Fits(e)) if e.status == fitsio::sys::BAD_HDU_NUM as i32 => {
-            return Ok(None);
-        }
+        Err(Error::Fits(e)) if e.status == sys::BAD_HDU_NUM as i32 => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     let bmaj: Vec<f32> = hdu.read_col(fptr, "BMAJ")?;

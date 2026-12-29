@@ -3,14 +3,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use atfits_rs::{delete_key, update_key_f64, update_key_i64, update_key_str};
 use fitscube_rs::bounding_box::{BoundingBox, get_common_bounding_box};
 use fitscube_rs::checks::{check_matching_axes, check_matching_shapes, read_input_headers};
 use fitscube_rs::combine::{CombineOptions, combine_fits};
 use fitscube_rs::error::FitsCubeError;
 use fitscube_rs::specs::read_spec_from_header;
-use fitsio::FitsFile;
-use fitsio::images::{ImageDescription, ImageType};
+use fitsio_pure::compat::FitsFile;
+use fitsio_pure::compat::headers::WritesKey;
+use fitsio_pure::compat::images::{ImageDescription, ImageType};
 
 /// `numpy.finfo(numpy.float32).tiny`, the NaN-PSF sentinel of the BEAMS table.
 const TINY: f32 = f32::MIN_POSITIVE;
@@ -142,10 +142,22 @@ fn file_list(dir: &Path) -> Vec<PathBuf> {
     })
 }
 
-/// Update a card in place (`write_key` would append a duplicate card).
-fn set_key(path: &Path, key: &str, value: f64) {
+/// Update a card, or add it.
+fn set_key<T: WritesKey>(path: &Path, key: &str, value: T) {
     let mut f = FitsFile::edit(path.to_string_lossy().as_ref()).unwrap();
-    update_key_f64(&mut f, key, value).unwrap();
+    let hdu = f.primary_hdu().unwrap();
+    hdu.write_key(&mut f, key, value).unwrap();
+}
+
+/// Blank the first card of the primary header that starts with `key`.
+fn delete_key(path: &Path, key: &str) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let mut cards = bytes.chunks_mut(80);
+    cards
+        .find(|c| c.starts_with(key.as_bytes()))
+        .unwrap()
+        .fill(b' ');
+    std::fs::write(path, bytes).unwrap();
 }
 
 fn options() -> CombineOptions {
@@ -156,28 +168,28 @@ fn options() -> CombineOptions {
 }
 
 fn read_i64(path: &Path, key: &str) -> i64 {
-    let mut f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
+    let f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
     let hdu = f.primary_hdu().unwrap();
-    hdu.read_key(&mut f, key).unwrap()
+    hdu.read_key(&f, key).unwrap()
 }
 
 /// The cube's planes, one `Vec` per channel (all non-spatial axes but the
 /// combine axis are degenerate in these tests).
 fn read_planes(path: &Path) -> Vec<Vec<f64>> {
-    let mut f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
+    let f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
     let hdu = f.primary_hdu().unwrap();
     let naxis = read_i64(path, "NAXIS");
     let n_chan = read_i64(path, &format!("NAXIS{naxis}")) as usize;
-    let data: Vec<f64> = hdu.read_image(&mut f).unwrap();
+    let data: Vec<f64> = hdu.read_image(&f).unwrap();
     data.chunks(data.len() / n_chan)
         .map(<[f64]>::to_vec)
         .collect()
 }
 
 fn read_beam_col(path: &Path, col: &str) -> Vec<f32> {
-    let mut f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
+    let f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
     let hdu = f.hdu("BEAMS").unwrap();
-    hdu.read_col(&mut f, col).unwrap()
+    hdu.read_col(&f, col).unwrap()
 }
 
 fn all_eq(plane: &[f64], value: f64) -> bool {
@@ -773,7 +785,7 @@ fn cli_blanks_zero_beams_by_default() {
 fn blank_rows(path: &Path, rows: usize) {
     let mut f = FitsFile::edit(path.to_string_lossy().as_ref()).unwrap();
     let hdu = f.primary_hdu().unwrap();
-    let mut data: Vec<f32> = hdu.read_image(&mut f).unwrap();
+    let mut data: Vec<f32> = hdu.read_image(&f).unwrap();
     for row in data.chunks_mut(8).take(rows) {
         row.fill(f32::NAN);
     }
@@ -815,9 +827,9 @@ fn bounding_box_can_be_supplied() {
     }
     for key in ["CRPIX1", "CRPIX2"] {
         let crpix = |path: &Path| {
-            let mut f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
+            let f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
             let hdu = f.primary_hdu().unwrap();
-            hdu.read_key::<f64>(&mut f, key).unwrap()
+            hdu.read_key::<f64>(&f, key).unwrap()
         };
         assert_eq!(crpix(&image_cube), crpix(&weight_cube), "{key}");
     }
@@ -883,11 +895,6 @@ fn scaled_integer_input_is_copied_losslessly() {
     ));
 }
 
-fn edit(path: &Path, f: impl FnOnce(&mut FitsFile)) {
-    let mut fptr = FitsFile::edit(path.to_string_lossy().as_ref()).unwrap();
-    f(&mut fptr);
-}
-
 /// The frequency of the first pixel follows the FITS WCS rules for CRPIX, CD
 /// and CUNIT.
 #[test]
@@ -901,25 +908,25 @@ fn header_frequency_follows_wcs() {
     assert_eq!(freq().unwrap(), 1e9 - 1e6);
 
     // CRPIX defaults to 0
-    edit(&path, |f| delete_key(f, "CRPIX4").unwrap());
+    delete_key(&path, "CRPIX4");
     assert_eq!(freq().unwrap(), 1e9 + 1e6);
 
     // CDi_i replaces CDELTi
-    edit(&path, |f| {
-        delete_key(f, "CDELT4").unwrap();
-        update_key_f64(f, "CRPIX4", 3.0).unwrap();
-        update_key_f64(f, "CD4_4", 5e5).unwrap();
-    });
+    delete_key(&path, "CDELT4");
+    set_key(&path, "CRPIX4", 3.0);
+    set_key(&path, "CD4_4", 5e5);
     assert_eq!(freq().unwrap(), 1e9 - 2.0 * 5e5);
 
-    edit(&path, |f| {
-        update_key_f64(f, "CRVAL4", 1000.0).unwrap();
-        update_key_f64(f, "CRPIX4", 1.0).unwrap();
-        update_key_str(f, "CUNIT4", "MHz").unwrap();
-    });
+    set_key(&path, "CRVAL4", 1000.0);
+    set_key(&path, "CRPIX4", 1.0);
+    set_key(&path, "CUNIT4", "MHz");
     assert_eq!(freq().unwrap(), 1e9);
 
-    edit(&path, |f| update_key_str(f, "CUNIT4", "m/s").unwrap());
+    // Some writers quote numbers
+    set_key(&path, "CRVAL4", "2000.0");
+    assert_eq!(freq().unwrap(), 2e9);
+
+    set_key(&path, "CUNIT4", "m/s");
     let err = freq().unwrap_err();
     assert!(matches!(err, FitsCubeError::InvalidSpec(_)), "{err:?}");
 }
@@ -981,13 +988,13 @@ fn integer_blank_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     let files = int16_planes(dir.path());
     for path in &files {
-        edit(path, |f| update_key_i64(f, "BLANK", 10).unwrap());
+        set_key(path, "BLANK", 10i64);
     }
     let out_cube = dir.path().join("cube.fits");
     combine_fits(&files, &out_cube, &options()).unwrap();
     assert_eq!(read_i64(&out_cube, "BLANK"), 10);
     let planes = read_planes(&out_cube);
-    // cfitsio does not apply BLANK when reading as f64 without a null value
+    // As in cfitsio, `read_image` does not apply BLANK
     assert!(all_eq(&planes[1], 10.0));
 
     let opts = CombineOptions {
@@ -1000,7 +1007,7 @@ fn integer_blank_is_kept() {
     assert!(all_nan(&planes[1]));
     assert!(all_eq(&planes[2], 20.0));
 
-    edit(&files[3], |f| update_key_i64(f, "BLANK", 11).unwrap());
+    set_key(&files[3], "BLANK", 11i64);
     let err = combine_fits(&files, &out_cube, &options()).unwrap_err();
     assert!(matches!(err, FitsCubeError::ScalingMismatch(_)), "{err:?}");
 }
@@ -1122,11 +1129,11 @@ fn grid_offset_is_recorded() {
         };
         combine_fits(&files, &out_cube, &opts).unwrap();
 
-        let mut f = FitsFile::open(out_cube.to_string_lossy().as_ref()).unwrap();
+        let f = FitsFile::open(out_cube.to_string_lossy().as_ref()).unwrap();
         let hdu = f.primary_hdu().unwrap();
-        let ctype: String = hdu.read_key(&mut f, "CTYPE4").unwrap();
+        let ctype: String = hdu.read_key(&f, "CTYPE4").unwrap();
         assert_eq!(ctype, "FREQ");
-        let error: f64 = hdu.read_key(&mut f, "CSYER4").unwrap();
+        let error: f64 = hdu.read_key(&f, "CSYER4").unwrap();
         // The grid is fitted to all inputs, so the offset is shared out among them
         assert!(error <= jitter + 1e-6, "{error}");
         assert_eq!(error > 0.1, jitter > 0.0, "{error}");
@@ -1136,23 +1143,23 @@ fn grid_offset_is_recorded() {
     let files = file_list(dir.path());
     let out_cube = dir.path().join("cube.fits");
     combine_fits(&files, &out_cube, &options()).unwrap();
-    let mut f = FitsFile::open(out_cube.to_string_lossy().as_ref()).unwrap();
+    let f = FitsFile::open(out_cube.to_string_lossy().as_ref()).unwrap();
     let hdu = f.primary_hdu().unwrap();
-    assert!(hdu.read_key::<f64>(&mut f, "CSYER4").is_err());
+    assert!(hdu.read_key::<f64>(&f, "CSYER4").is_err());
 }
 
 // fitscube 2.9 header fixes
 
 fn read_f64(path: &Path, key: &str) -> f64 {
-    let mut f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
+    let f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
     let hdu = f.primary_hdu().unwrap();
-    hdu.read_key(&mut f, key).unwrap()
+    hdu.read_key(&f, key).unwrap()
 }
 
 fn read_str(path: &Path, key: &str) -> String {
-    let mut f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
+    let f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
     let hdu = f.primary_hdu().unwrap();
-    hdu.read_key(&mut f, key).unwrap()
+    hdu.read_key(&f, key).unwrap()
 }
 
 /// A CD matrix replaces CDELT, so the cube's spectral CD element must hold the
@@ -1162,11 +1169,10 @@ fn cd_matrix_carries_the_step() {
     let dir = tempfile::tempdir().unwrap();
     let files = file_list(dir.path());
     for file in &files {
-        let mut f = FitsFile::edit(file.to_string_lossy().as_ref()).unwrap();
-        update_key_f64(&mut f, "CD1_1", -1e-3).unwrap();
-        update_key_f64(&mut f, "CD2_2", 1e-3).unwrap();
-        delete_key(&mut f, "CDELT1").unwrap();
-        delete_key(&mut f, "CDELT2").unwrap();
+        set_key(file, "CD1_1", -1e-3);
+        set_key(file, "CD2_2", 1e-3);
+        delete_key(file, "CDELT1");
+        delete_key(file, "CDELT2");
     }
     let out = dir.path().join("cube.fits");
     combine_fits(&files, &out, &options()).unwrap();
@@ -1178,11 +1184,10 @@ fn cd_matrix_carries_the_step() {
 fn time_file_list(dir: &Path) -> Vec<PathBuf> {
     let files = file_list(dir);
     for (i, file) in files.iter().enumerate() {
-        let mut f = FitsFile::edit(file.to_string_lossy().as_ref()).unwrap();
-        update_key_str(&mut f, "DATE-OBS", &format!("2024-01-01T00:00:0{i}")).unwrap();
-        update_key_f64(&mut f, "MJDREF", 51544.0).unwrap();
-        update_key_f64(&mut f, "MJDREFI", 51544.0).unwrap();
-        update_key_str(&mut f, "TIMESYS", "TT").unwrap();
+        set_key(file, "DATE-OBS", format!("2024-01-01T00:00:0{i}"));
+        set_key(file, "MJDREF", 51544.0);
+        set_key(file, "MJDREFI", 51544.0);
+        set_key(file, "TIMESYS", "TT");
     }
     files
 }
@@ -1201,8 +1206,9 @@ fn time_axis_reference_is_set() {
     combine_fits(&files, &out, &opts).unwrap();
     assert_eq!(read_f64(&out, "MJDREF"), 0.0);
     assert_eq!(read_str(&out, "TIMESYS"), "UTC");
-    let mut f = FitsFile::open(out.to_string_lossy().as_ref()).unwrap();
-    assert!(!atfits_rs::key_exists(&mut f, "MJDREFI").unwrap());
+    let f = FitsFile::open(out.to_string_lossy().as_ref()).unwrap();
+    let hdu = f.primary_hdu().unwrap();
+    assert!(hdu.read_key::<String>(&f, "MJDREFI").is_err());
     assert_eq!(read_str(&out, "CTYPE5"), "TIME");
 }
 

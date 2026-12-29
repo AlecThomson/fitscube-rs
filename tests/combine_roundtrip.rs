@@ -4,14 +4,14 @@
 //! under plain `cargo test`.
 use std::path::{Path, PathBuf};
 
-use atfits_rs::{has_key, update_key_f64, update_key_logical};
 use fitscube_rs::combine::{CombineOptions, combine_fits};
 use fitscube_rs::error::FitsCubeError;
 use fitscube_rs::extract::{
     ExtractOptions, ExtractPlanesOptions, extract_plane_from_cube, extract_planes_from_cube,
 };
-use fitsio::FitsFile;
-use fitsio::images::{ImageDescription, ImageType};
+use fitsio_pure::compat::FitsFile;
+use fitsio_pure::compat::headers::WritesKey;
+use fitsio_pure::compat::images::{ImageDescription, ImageType};
 
 /// Write a 2D image (ny × nx) filled with `fill`, tagged with REFFREQ and a
 /// minimal celestial WCS.
@@ -45,21 +45,34 @@ fn write_image(path: &Path, ny: usize, nx: usize, reffreq: f64, fill: f32, beam:
 }
 
 fn read_string_key(path: &Path, key: &str) -> String {
-    let mut f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
+    let f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
     let hdu = f.primary_hdu().unwrap();
-    hdu.read_key::<String>(&mut f, key).unwrap()
+    hdu.read_key::<String>(&f, key).unwrap()
 }
 
 fn read_f64_key(path: &Path, key: &str) -> f64 {
-    let mut f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
+    let f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
     let hdu = f.primary_hdu().unwrap();
-    hdu.read_key::<f64>(&mut f, key).unwrap()
+    hdu.read_key::<f64>(&f, key).unwrap()
 }
 
 fn read_i64_key(path: &Path, key: &str) -> i64 {
-    let mut f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
+    let f = FitsFile::open(path.to_string_lossy().as_ref()).unwrap();
     let hdu = f.primary_hdu().unwrap();
-    hdu.read_key::<i64>(&mut f, key).unwrap()
+    hdu.read_key::<i64>(&f, key).unwrap()
+}
+
+fn has_key(path: &Path, key: &str) -> bool {
+    let f = FitsFile::open(path).unwrap();
+    let hdu = f.primary_hdu().unwrap();
+    hdu.read_key::<String>(&f, key).is_ok()
+}
+
+/// Update a card, or add it.
+fn set_key<T: WritesKey>(path: &Path, key: &str, value: T) {
+    let mut f = FitsFile::edit(path).unwrap();
+    let hdu = f.primary_hdu().unwrap();
+    hdu.write_key(&mut f, key, value).unwrap();
 }
 
 #[test]
@@ -89,12 +102,12 @@ fn combine_three_frequency_images() {
     assert!((read_f64_key(&out, "CDELT3") - 1.0e9).abs() < 1.0);
 
     // Data: each plane holds its fill value.
-    let mut f = FitsFile::open(out.to_string_lossy().as_ref()).unwrap();
+    let f = FitsFile::open(out.to_string_lossy().as_ref()).unwrap();
     let hdu = f.primary_hdu().unwrap();
     let plane = ny * nx;
     for (chan, expect) in [(0usize, 10.0f32), (1, 20.0), (2, 30.0)] {
         let start = chan * plane;
-        let data: Vec<f32> = hdu.read_section(&mut f, start, start + plane).unwrap();
+        let data: Vec<f32> = hdu.read_section(&f, start, start + plane).unwrap();
         assert!(
             data.iter().all(|&v| (v - expect).abs() < 1e-6),
             "channel {chan} expected {expect}"
@@ -125,9 +138,9 @@ fn combine_then_extract_roundtrips_plane() {
     assert_eq!(plane, dir.path().join("c.channel-2.fits"));
 
     // Extracted plane holds channel 2's data and the right reference value.
-    let mut f = FitsFile::open(plane.to_string_lossy().as_ref()).unwrap();
+    let f = FitsFile::open(plane.to_string_lossy().as_ref()).unwrap();
     let hdu = f.primary_hdu().unwrap();
-    let data: Vec<f32> = hdu.read_image(&mut f).unwrap();
+    let data: Vec<f32> = hdu.read_image(&f).unwrap();
     assert!(data.iter().all(|&v| (v - 2.0).abs() < 1e-6));
     assert!((read_f64_key(&plane, "CRVAL3") - (1.0e9 + 2.0e8)).abs() < 1.0);
 }
@@ -156,9 +169,9 @@ fn varying_beams_emit_beam_table() {
 
     // CASAMBM set, primary beam keywords gone, BEAMS extension present.
     assert!(read_string_key(&cube, "CASAMBM").contains('T') || read_i64_key(&cube, "CASAMBM") == 1);
-    let mut f = FitsFile::open(cube.to_string_lossy().as_ref()).unwrap();
+    let f = FitsFile::open(cube.to_string_lossy().as_ref()).unwrap();
     let beams = f.hdu("BEAMS").expect("BEAMS extension present");
-    let bmaj: Vec<f32> = beams.read_col(&mut f, "BMAJ").unwrap();
+    let bmaj: Vec<f32> = beams.read_col(&f, "BMAJ").unwrap();
     assert_eq!(bmaj.len(), 3);
     // First channel BMAJ ≈ 0.01 deg = 36 arcsec.
     assert!((bmaj[0] - 36.0).abs() < 1e-3);
@@ -167,7 +180,7 @@ fn varying_beams_emit_beam_table() {
         ("TUNIT2", "arcsec"),
         ("TUNIT3", "deg"),
     ] {
-        assert_eq!(beams.read_key::<String>(&mut f, key).unwrap(), unit);
+        assert_eq!(beams.read_key::<String>(&f, key).unwrap(), unit);
     }
 }
 
@@ -214,19 +227,15 @@ fn extract_uses_crpix() {
     let dir = tempfile::tempdir().unwrap();
     let cube = small_cube(dir.path(), false);
     // The same axis, referenced to the third plane
-    let mut f = FitsFile::edit(cube.to_string_lossy().as_ref()).unwrap();
-    update_key_f64(&mut f, "CRPIX3", 3.0).unwrap();
-    update_key_f64(&mut f, "CRVAL3", 1.2e9).unwrap();
-    drop(f);
+    set_key(&cube, "CRPIX3", 3.0);
+    set_key(&cube, "CRVAL3", 1.2e9);
     let plane = extract_chan(&cube, 1).unwrap();
     assert_eq!(read_f64_key(&plane, "CRVAL3"), 1.1e9);
     assert_eq!(read_f64_key(&plane, "CRPIX3"), 1.0);
 
     // PCi_i scales CDELTi
-    let mut f = FitsFile::edit(cube.to_string_lossy().as_ref()).unwrap();
-    update_key_f64(&mut f, "CDELT3", 5e7).unwrap();
-    update_key_f64(&mut f, "PC3_3", 2.0).unwrap();
-    drop(f);
+    set_key(&cube, "CDELT3", 5e7);
+    set_key(&cube, "PC3_3", 2.0);
     let opts = ExtractOptions {
         channel_index: Some(1),
         overwrite: true,
@@ -240,12 +249,10 @@ fn extract_uses_crpix() {
 fn extract_without_beam_table_continues() {
     let dir = tempfile::tempdir().unwrap();
     let cube = small_cube(dir.path(), false);
-    let mut f = FitsFile::edit(cube.to_string_lossy().as_ref()).unwrap();
-    update_key_logical(&mut f, "CASAMBM", true).unwrap();
-    drop(f);
+    set_key(&cube, "CASAMBM", true);
     let plane = extract_chan(&cube, 1).unwrap();
-    assert!(!has_key(&plane, "BMAJ").unwrap());
-    assert!(!has_key(&plane, "CASAMBM").unwrap());
+    assert!(!has_key(&plane, "BMAJ"));
+    assert!(!has_key(&plane, "CASAMBM"));
 }
 
 #[test]
@@ -255,12 +262,10 @@ fn extract_reports_short_beam_table() {
     let plane = extract_chan(&cube, 3).unwrap();
     assert!((read_f64_key(&plane, "BMAJ") - 0.04).abs() < 1e-6);
 
-    // Drop the last two rows of the table
-    let mut f = FitsFile::edit(cube.to_string_lossy().as_ref()).unwrap();
-    f.hdu("BEAMS").unwrap();
-    let mut status = 0;
-    unsafe { fitsio::sys::ffdrow(f.as_raw(), 3, 2, &mut status) };
-    assert_eq!(status, 0);
+    // Drop the last two rows of the table: its data unit is one block either way
+    let mut f = FitsFile::edit(&cube).unwrap();
+    let beams = f.hdu("BEAMS").unwrap();
+    beams.write_key(&mut f, "NAXIS2", 2i64).unwrap();
     drop(f);
     let err = extract_chan(&cube, 3).unwrap_err();
     assert!(matches!(err, FitsCubeError::ChannelMissing(_)), "{err:?}");
@@ -285,9 +290,9 @@ fn extract_checks_index_against_target_axis() {
 }
 
 fn read_plane_data(path: &Path) -> Vec<f32> {
-    let mut f = FitsFile::open(path).unwrap();
+    let f = FitsFile::open(path).unwrap();
     let hdu = f.primary_hdu().unwrap();
-    hdu.read_image(&mut f).unwrap()
+    hdu.read_image(&f).unwrap()
 }
 
 /// A cube stored in an image extension, behind an empty primary HDU.
@@ -296,11 +301,21 @@ fn extract_from_image_extension() {
     let dir = tempfile::tempdir().unwrap();
     let cube = small_cube(dir.path(), false);
     let ext_cube = dir.path().join("ext.fits");
-    let mut src = FitsFile::open(&cube).unwrap();
     let mut dst = FitsFile::create(&ext_cube).open().unwrap();
-    let mut status = 0;
-    unsafe { fitsio::sys::ffcopy(src.as_raw(), dst.as_raw(), 0, &mut status) };
-    assert_eq!(status, 0);
+    let desc = ImageDescription {
+        data_type: ImageType::Float,
+        dimensions: &[4, 3, 3],
+    };
+    let hdu = dst.create_image("CUBE", &desc).unwrap();
+    hdu.write_image(&mut dst, &read_plane_data(&cube)).unwrap();
+    for key in ["CTYPE1", "CTYPE2", "CTYPE3", "CUNIT3"] {
+        hdu.write_key(&mut dst, key, read_string_key(&cube, key))
+            .unwrap();
+    }
+    for key in ["CRPIX3", "CRVAL3", "CDELT3"] {
+        hdu.write_key(&mut dst, key, read_f64_key(&cube, key))
+            .unwrap();
+    }
     drop(dst);
 
     let opts = ExtractOptions {
@@ -324,7 +339,7 @@ fn extract_every_plane() {
         assert_eq!(plane, &dir.path().join(format!("c.channel-{i}.fits")));
         assert!(read_plane_data(plane).iter().all(|&v| v == i as f32));
         assert!((read_f64_key(plane, "BMAJ") - 0.01 * (i as f64 + 1.0)).abs() < 1e-6);
-        assert!(!has_key(plane, "CASAMBM").unwrap());
+        assert!(!has_key(plane, "CASAMBM"));
     }
     let opts = ExtractPlanesOptions {
         output_paths: Some(vec![dir.path().join("a.fits")]),

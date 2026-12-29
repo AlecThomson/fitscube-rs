@@ -3,13 +3,15 @@
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 
-use atfits_rs::{HeaderGeom, TargetAxis, key_exists, key_f64, key_i64, key_string};
-use fitsio::FitsFile;
+use fitsio_pure::compat::FitsFile;
 use rayon::prelude::*;
 
 use crate::beams::Beam;
 use crate::error::{FitsCubeError, Result};
+use crate::header::key;
+use crate::input::plain_image;
 use crate::specs::utc_to_mjdsec;
+pub use crate::wcs::TargetAxis;
 use crate::wcs::{find_axis, hz_per_unit, world};
 
 /// What combine needs from the primary header of one input.
@@ -42,16 +44,17 @@ pub struct Storage {
 
 impl InputHeader {
     pub fn read(path: &Path) -> Result<Self> {
-        let mut fptr = FitsFile::open(path)?;
-        fptr.primary_hdu()?;
-        let f = &mut fptr;
-        let geom = HeaderGeom::from_file(f)?;
-        if geom.naxis < 2 {
-            return Err(FitsCubeError::UnsupportedNaxis(geom.naxis as i64));
+        let fptr = FitsFile::open(path)?;
+        let hdu = fptr.primary_hdu()?;
+        let (bitpix, dims) = plain_image(fptr.parsed()?.primary())?;
+        if dims.len() < 2 {
+            return Err(FitsCubeError::UnsupportedNaxis(dims.len() as i64));
         }
-        let ctypes = (1..=geom.naxis)
+        let number = |name: &str| key::<f64>(&fptr, &hdu, name);
+        let string = |name: &str| key::<String>(&fptr, &hdu, name);
+        let ctypes = (1..=dims.len())
             .map(|n| {
-                let ctype = key_string(f, &format!("CTYPE{n}"))?;
+                let ctype = string(&format!("CTYPE{n}"))?;
                 Ok(ctype.map(|c| c.trim().to_string()).unwrap_or_default())
             })
             .collect::<Result<Vec<_>>>()?;
@@ -60,10 +63,10 @@ impl InputHeader {
             None => None,
             Some(i) => {
                 let n = i + 1;
-                let crval = key_f64(f, &format!("CRVAL{n}"))?.unwrap_or(0.0);
-                let cdelt = key_f64(f, &format!("CDELT{n}"))?.unwrap_or(1.0);
-                let crpix = key_f64(f, &format!("CRPIX{n}"))?.unwrap_or(0.0);
-                let codes = (1..=geom.dims[i])
+                let crval = number(&format!("CRVAL{n}"))?.unwrap_or(0.0);
+                let cdelt = number(&format!("CDELT{n}"))?.unwrap_or(1.0);
+                let crpix = number(&format!("CRPIX{n}"))?.unwrap_or(0.0);
+                let codes = (1..=dims[i])
                     .map(|pix| (crval + cdelt * (pix as f64 - crpix)).round() as i64)
                     .collect();
                 Some(codes)
@@ -71,29 +74,29 @@ impl InputHeader {
         };
 
         let storage = Storage {
-            bitpix: geom.bitpix,
-            bscale: key_f64(f, "BSCALE")?,
-            bzero: key_f64(f, "BZERO")?,
-            blank: key_i64(f, "BLANK")?,
+            bitpix,
+            bscale: number("BSCALE")?,
+            bzero: number("BZERO")?,
+            blank: key(&fptr, &hdu, "BLANK")?,
         };
-        let beam = match key_f64(f, "BMAJ")? {
+        let beam = match number("BMAJ")? {
             None => None,
             Some(major_deg) => Some(Beam {
                 major_deg,
-                minor_deg: key_f64(f, "BMIN")?.unwrap_or(f64::NAN),
-                pa_deg: key_f64(f, "BPA")?.unwrap_or(f64::NAN),
+                minor_deg: number("BMIN")?.unwrap_or(f64::NAN),
+                pa_deg: number("BPA")?.unwrap_or(f64::NAN),
             }),
         };
         Ok(Self {
             stokes_codes,
             storage,
             beam,
-            reffreq: key_f64(f, "REFFREQ")?,
-            date_obs: key_string(f, "DATE-OBS")?,
-            has_cd: key_exists(f, "CD1_1")?,
-            has_pc: key_exists(f, "PC1_1")?,
-            freq_axis: find_axis(f, "FREQ")?,
-            dims: geom.dims,
+            reffreq: number("REFFREQ")?,
+            date_obs: string("DATE-OBS")?,
+            has_cd: string("CD1_1")?.is_some(),
+            has_pc: string("PC1_1")?.is_some(),
+            freq_axis: find_axis(&fptr, &hdu, dims.len(), "FREQ")?,
+            dims: dims.to_vec(),
             ctypes,
         })
     }

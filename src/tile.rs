@@ -3,56 +3,23 @@
 //! Planes are read as raw bytes, their tiles compressed across threads, and the
 //! table and heap written in plane order, so the output does not depend on the
 //! thread count.
-use std::ffi::{c_double, c_float, c_int, c_long};
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::mpsc::sync_channel;
 
-use atfits_rs::{hdu_count, hdu_offsets, image_bitpix, image_shape, is_compressed_image, key_bool};
-use fitsio::FitsFile;
-use fitsio::errors::check_status;
-use fitsio::sys;
+use fitsio_pure::compat::FitsFile;
+use fitsio_pure::compress::NoisePixel;
+use fitsio_pure::hdu::HduInfo;
+use fitsio_pure::header::Header;
+use fitsio_pure::value::Value;
 use flate2::{Compression, GzBuilder};
 use rayon::prelude::*;
 
 use crate::error::{FitsCubeError, Result};
-use crate::header::{pad_card, user_cards};
-
-unsafe extern "C" {
-    fn fits_init_randoms() -> c_int;
-    fn fits_quantize_float(
-        row: c_long,
-        fdata: *mut c_float,
-        nxpix: c_long,
-        nypix: c_long,
-        nullcheck: c_int,
-        in_null_value: c_float,
-        qlevel: c_float,
-        dither_method: c_int,
-        idata: *mut c_int,
-        bscale: *mut c_double,
-        bzero: *mut c_double,
-        iminval: *mut c_int,
-        imaxval: *mut c_int,
-    ) -> c_int;
-    fn fits_quantize_double(
-        row: c_long,
-        fdata: *mut c_double,
-        nxpix: c_long,
-        nypix: c_long,
-        nullcheck: c_int,
-        in_null_value: c_double,
-        qlevel: c_float,
-        dither_method: c_int,
-        idata: *mut c_int,
-        bscale: *mut c_double,
-        bzero: *mut c_double,
-        iminval: *mut c_int,
-        imaxval: *mut c_int,
-    ) -> c_int;
-    fn fits_rcomp(a: *mut c_int, nx: c_int, c: *mut u8, clen: c_int, nblock: c_int) -> c_int;
-}
+use crate::header::{keep_card, key_bool};
+use crate::input::{open_input, plain_image};
+use crate::quantize::{NULL_VALUE, quantise, rice};
 
 /// How the tiles are compressed.
 #[derive(Clone, Copy, Debug)]
@@ -72,107 +39,21 @@ pub(crate) struct TileSettings {
 }
 
 /// The float types a tile may hold.
-trait TileFloat: Copy + Send + Sync {
-    const BITPIX: i64;
-    /// CFITSIO's stand-in for NaN while quantising.
-    const NULL: Self;
+trait TileFloat: NoisePixel + Into<f64> {
     fn from_be(bytes: &[u8]) -> Self;
-    fn is_nan(self) -> bool;
-    /// `fits_quantize_float` or `fits_quantize_double`: its status, scale and zero.
-    unsafe fn quantize(
-        row: c_long,
-        data: &mut [Self],
-        nx: c_long,
-        ny: c_long,
-        nullcheck: c_int,
-        level: f32,
-        idata: &mut [c_int],
-    ) -> (c_int, f64, f64);
 }
 
 impl TileFloat for f32 {
-    const BITPIX: i64 = -32;
-    const NULL: Self = -9.11912E-36;
     fn from_be(bytes: &[u8]) -> Self {
         Self::from_be_bytes(bytes.try_into().unwrap())
-    }
-    fn is_nan(self) -> bool {
-        self.is_nan()
-    }
-    unsafe fn quantize(
-        row: c_long,
-        data: &mut [Self],
-        nx: c_long,
-        ny: c_long,
-        nullcheck: c_int,
-        level: f32,
-        idata: &mut [c_int],
-    ) -> (c_int, f64, f64) {
-        let (mut imin, mut imax) = (0, 0);
-        let (mut scale, mut zero) = (0.0, 0.0);
-        let status = unsafe {
-            fits_quantize_float(
-                row,
-                data.as_mut_ptr(),
-                nx,
-                ny,
-                nullcheck,
-                Self::NULL,
-                level,
-                SUBTRACTIVE_DITHER_2,
-                idata.as_mut_ptr(),
-                &mut scale,
-                &mut zero,
-                &mut imin,
-                &mut imax,
-            )
-        };
-        (status, scale, zero)
     }
 }
 
 impl TileFloat for f64 {
-    const BITPIX: i64 = -64;
-    const NULL: Self = -9.1191291391491E-36;
     fn from_be(bytes: &[u8]) -> Self {
         Self::from_be_bytes(bytes.try_into().unwrap())
     }
-    fn is_nan(self) -> bool {
-        self.is_nan()
-    }
-    unsafe fn quantize(
-        row: c_long,
-        data: &mut [Self],
-        nx: c_long,
-        ny: c_long,
-        nullcheck: c_int,
-        level: f32,
-        idata: &mut [c_int],
-    ) -> (c_int, f64, f64) {
-        let (mut imin, mut imax) = (0, 0);
-        let (mut scale, mut zero) = (0.0, 0.0);
-        let status = unsafe {
-            fits_quantize_double(
-                row,
-                data.as_mut_ptr(),
-                nx,
-                ny,
-                nullcheck,
-                Self::NULL,
-                level,
-                SUBTRACTIVE_DITHER_2,
-                idata.as_mut_ptr(),
-                &mut scale,
-                &mut zero,
-                &mut imin,
-                &mut imax,
-            )
-        };
-        (status, scale, zero)
-    }
 }
-
-const SUBTRACTIVE_DITHER_2: c_int = 2;
 
 /// One compressed tile: a row of the table.
 #[derive(Default)]
@@ -192,8 +73,8 @@ struct Source {
     /// `dims[0]` = NAXIS1.
     dims: Vec<usize>,
     bitpix: i64,
-    /// Header cards worth keeping, 80 bytes each.
-    cards: Vec<u8>,
+    /// Header cards worth keeping.
+    cards: Header,
     extend: bool,
 }
 
@@ -242,28 +123,18 @@ impl Layout {
 
 /// Header facts for the compression guards: BITPIX and FCLOSSY of the image.
 pub(crate) fn image_kind(cube: &Path) -> Result<(i64, bool)> {
-    let mut fptr = FitsFile::open(cube)?;
-    fptr.primary_hdu()?;
-    Ok((
-        image_bitpix(&mut fptr)?,
-        key_bool(&mut fptr, "FCLOSSY")?.unwrap_or(false),
-    ))
+    let fptr = FitsFile::open(cube)?;
+    let (bitpix, _) = plain_image(fptr.parsed()?.primary())?;
+    let lossy = key_bool(&fptr, &fptr.primary_hdu()?, "FCLOSSY")?;
+    Ok((bitpix, lossy.unwrap_or(false)))
 }
 
 /// Whether any HDU of `cube` is a tile-compressed image.
 pub(crate) fn has_compressed_hdu(cube: &Path) -> Result<bool> {
-    Ok(compressed_hdu(&mut FitsFile::open(cube)?)?.is_some())
-}
-
-/// The index of the first tile-compressed HDU.
-pub(crate) fn compressed_hdu(fptr: &mut FitsFile) -> Result<Option<usize>> {
-    for i in 0..hdu_count(fptr)? {
-        fptr.hdu(i)?;
-        if is_compressed_image(fptr)? {
-            return Ok(Some(i));
-        }
-    }
-    Ok(None)
+    Ok(FitsFile::open(cube)?
+        .parsed()?
+        .iter()
+        .any(|hdu| matches!(hdu.info, HduInfo::CompressedImage { .. })))
 }
 
 /// Tile-compress the float image in the primary HDU of `cube` into `output`,
@@ -299,14 +170,6 @@ pub(crate) fn tile_compress(
             crc.sum() % 10000 + 1
         }
     };
-    if matches!(settings.codec, TileCodec::Rice1 { .. }) {
-        // Fills CFITSIO's shared table of random numbers, before threads race to
-        if unsafe { fits_init_randoms() } != 0 {
-            return Err(FitsCubeError::Atfits(
-                "CFITSIO could not set up its dither table".into(),
-            ));
-        }
-    }
     let table = TableHeader {
         source: &source,
         layout: &layout,
@@ -316,12 +179,13 @@ pub(crate) fn tile_compress(
     };
 
     let mut out = BufWriter::with_capacity(8 << 20, File::create(output)?);
-    out.write_all(&primary_header())?;
+    // Empty, as the compressed image goes in an extension
+    out.write_all(&Header::primary(8, &[])?.to_bytes()?)?;
     let table_start = out.stream_position()?;
     let mut descriptors = vec![0u8; n_rows * table.row_width()];
     let mut max_lengths = [0usize; 2];
-    let placeholder_len = table.header(0, max_lengths).len();
-    out.write_all(&table.header(0, max_lengths))?;
+    let placeholder = table.header(0, max_lengths)?;
+    out.write_all(&placeholder)?;
     out.write_all(&descriptors)?;
 
     // Tiles, not planes, are the unit of work, so a 2D image or a cube of a few
@@ -412,9 +276,9 @@ pub(crate) fn tile_compress(
     let end = out.stream_position()?;
     out.write_all(&vec![0u8; (2880 - end as usize % 2880) % 2880])?;
     // Only fixed-width values change, but a header that grew would overwrite the table
-    let header = table.header(heap_size, max_lengths);
-    if header.len() != placeholder_len {
-        return Err(FitsCubeError::Atfits(
+    let header = table.header(heap_size, max_lengths)?;
+    if header.len() != placeholder.len() {
+        return Err(FitsCubeError::Other(
             "the table header grew past its placeholder".into(),
         ));
     }
@@ -427,55 +291,20 @@ pub(crate) fn tile_compress(
 }
 
 fn open_source(cube: &Path) -> Result<Source> {
-    let mut fptr = FitsFile::open(cube)?;
-    fptr.primary_hdu()?;
-    let dims = image_shape(&mut fptr)?;
-    let (bitpix, _) = image_kind(cube)?;
+    let fptr = FitsFile::open(cube)?;
+    let hdu = fptr.parsed()?.primary();
+    let (bitpix, dims) = plain_image(hdu)?;
+    let primary = fptr.primary_hdu()?;
+    let mut cards = primary.read_header(&fptr)?;
+    cards.retain(|name| keep_card(name, bitpix));
     Ok(Source {
+        cards,
         file: File::open(cube)?,
-        data_start: hdu_offsets(&mut fptr)?.data_start,
-        dims,
+        data_start: hdu.data_start as u64,
+        dims: dims.to_vec(),
         bitpix,
-        cards: user_cards(&mut fptr, false)?,
-        extend: key_bool(&mut fptr, "EXTEND")?.unwrap_or(false),
+        extend: key_bool(&fptr, &primary, "EXTEND")?.unwrap_or(false),
     })
-}
-
-/// A card with a fixed-format value: numbers and logicals right-justified,
-/// strings quoted from column 11.
-fn card(name: &str, value: CardValue) -> [u8; 80] {
-    let text = match value {
-        CardValue::Int(v) => format!("{name:<8}= {v:>20}"),
-        CardValue::Float(v) => format!("{name:<8}= {:>20}", format!("{v:?}").to_uppercase()),
-        CardValue::Bool(v) => format!("{name:<8}= {:>20}", if v { "T" } else { "F" }),
-        CardValue::Str(v) => format!("{name:<8}= '{:<8}'", v.replace('\'', "''")),
-    };
-    pad_card(text.as_bytes())
-}
-
-enum CardValue<'a> {
-    Int(i64),
-    Float(f64),
-    Bool(bool),
-    Str(&'a str),
-}
-
-/// Cards, then END, padded to a whole number of blocks.
-fn finish(mut cards: Vec<u8>) -> Vec<u8> {
-    cards.extend_from_slice(&pad_card(b"END"));
-    cards.resize(cards.len().div_ceil(2880) * 2880, b' ');
-    cards
-}
-
-/// An empty primary HDU, as the compressed image goes in an extension.
-fn primary_header() -> Vec<u8> {
-    use CardValue::*;
-    let mut cards = Vec::new();
-    cards.extend(card("SIMPLE", Bool(true)));
-    cards.extend(card("BITPIX", Int(8)));
-    cards.extend(card("NAXIS", Int(0)));
-    cards.extend(card("EXTEND", Bool(true)));
-    finish(cards)
 }
 
 /// The binary-table header of the compressed image.
@@ -497,34 +326,34 @@ impl TableHeader<'_> {
         if self.is_rice() { 48 } else { 16 }
     }
 
-    fn header(&self, heap_size: usize, max_lengths: [usize; 2]) -> Vec<u8> {
-        use CardValue::*;
+    fn header(&self, heap_size: usize, max_lengths: [usize; 2]) -> Result<Vec<u8>> {
+        use Value::{Float, Integer as Int, Logical};
+        let text = |s: &str| Value::String(s.into());
         let mut columns = vec![("COMPRESSED_DATA", format!("1QB({})", max_lengths[0]))];
         if self.is_rice() {
             columns.push(("GZIP_COMPRESSED_DATA", format!("1QB({})", max_lengths[1])));
             columns.push(("ZSCALE", "1D".into()));
             columns.push(("ZZERO", "1D".into()));
         }
-        let mut c: Vec<[u8; 80]> = vec![
-            card("XTENSION", Str("BINTABLE")),
-            card("BITPIX", Int(8)),
-            card("NAXIS", Int(2)),
-            card("NAXIS1", Int(self.row_width() as i64)),
-            card("NAXIS2", Int(self.n_rows as i64)),
-            card("PCOUNT", Int(heap_size as i64)),
-            card("GCOUNT", Int(1)),
-            card("TFIELDS", Int(columns.len() as i64)),
-        ];
+        let mut h = Header::default();
+        h.set("XTENSION", text("BINTABLE"))?;
+        h.set("BITPIX", Int(8))?;
+        h.set("NAXIS", Int(2))?;
+        h.set("NAXIS1", Int(self.row_width() as i64))?;
+        h.set("NAXIS2", Int(self.n_rows as i64))?;
+        h.set("PCOUNT", Int(heap_size as i64))?;
+        h.set("GCOUNT", Int(1))?;
+        h.set("TFIELDS", Int(columns.len() as i64))?;
         for (i, (name, form)) in columns.iter().enumerate() {
-            c.push(card(&format!("TTYPE{}", i + 1), Str(name)));
-            c.push(card(&format!("TFORM{}", i + 1), Str(form)));
+            h.set(&format!("TTYPE{}", i + 1), text(name))?;
+            h.set(&format!("TFORM{}", i + 1), text(form))?;
         }
-        c.push(card("ZIMAGE", Bool(true)));
-        c.push(card("ZSIMPLE", Bool(true)));
-        c.push(card("ZBITPIX", Int(self.source.bitpix)));
-        c.push(card("ZNAXIS", Int(self.source.dims.len() as i64)));
+        h.set("ZIMAGE", Logical(true))?;
+        h.set("ZSIMPLE", Logical(true))?;
+        h.set("ZBITPIX", Int(self.source.bitpix))?;
+        h.set("ZNAXIS", Int(self.source.dims.len() as i64))?;
         for (i, &n) in self.source.dims.iter().enumerate() {
-            c.push(card(&format!("ZNAXIS{}", i + 1), Int(n as i64)));
+            h.set(&format!("ZNAXIS{}", i + 1), Int(n as i64))?;
         }
         let (ty, tx) = self.layout.tile;
         for i in 0..self.source.dims.len() {
@@ -533,31 +362,29 @@ impl TableHeader<'_> {
                 1 => ty,
                 _ => 1,
             };
-            c.push(card(&format!("ZTILE{}", i + 1), Int(n as i64)));
+            h.set(&format!("ZTILE{}", i + 1), Int(n as i64))?;
         }
         if self.source.extend {
-            c.push(card("ZEXTEND", Bool(true)));
+            h.set("ZEXTEND", Logical(true))?;
         }
         match self.codec {
-            TileCodec::Gzip2 { .. } => c.push(card("ZCMPTYPE", Str("GZIP_2"))),
+            TileCodec::Gzip2 { .. } => h.set("ZCMPTYPE", text("GZIP_2"))?,
             TileCodec::Rice1 { level } => {
-                c.push(card("ZCMPTYPE", Str("RICE_1")));
-                c.push(card("ZNAME1", Str("BLOCKSIZE")));
-                c.push(card("ZVAL1", Int(32)));
-                c.push(card("ZNAME2", Str("BYTEPIX")));
-                c.push(card("ZVAL2", Int(4)));
-                c.push(card("ZNAME3", Str("NOISEBIT")));
-                c.push(card("ZVAL3", Float(f64::from(level))));
-                c.push(card("ZQUANTIZ", Str("SUBTRACTIVE_DITHER_2")));
-                c.push(card("ZDITHER0", Int(i64::from(self.seed))));
-                // What CFITSIO quantises a blank pixel to
-                c.push(card("ZBLANK", Int(-2147483647)));
+                h.set("ZCMPTYPE", text("RICE_1"))?;
+                h.set("ZNAME1", text("BLOCKSIZE"))?;
+                h.set("ZVAL1", Int(32))?;
+                h.set("ZNAME2", text("BYTEPIX"))?;
+                h.set("ZVAL2", Int(4))?;
+                h.set("ZNAME3", text("NOISEBIT"))?;
+                h.set("ZVAL3", Float(f64::from(level)))?;
+                h.set("ZQUANTIZ", text("SUBTRACTIVE_DITHER_2"))?;
+                h.set("ZDITHER0", Int(i64::from(self.seed)))?;
+                h.set("ZBLANK", Int(NULL_VALUE.into()))?;
             }
         }
-        c.push(card("EXTNAME", Str("COMPRESSED_IMAGE")));
-        let mut bytes: Vec<u8> = c.concat();
-        bytes.extend_from_slice(&self.source.cards);
-        finish(bytes)
+        h.set("EXTNAME", text("COMPRESSED_IMAGE"))?;
+        h.append(&self.source.cards);
+        Ok(h.to_bytes()?)
     }
 }
 
@@ -591,8 +418,8 @@ fn compress_tile(
             let mut raw = Vec::with_capacity((y1 - y0) * width);
             rows.for_each(|r| raw.extend_from_slice(r));
             // CFITSIO's own convention for the dither of table row `row`
-            let row = row as c_long + c_long::from(seed);
-            let (nx, ny) = ((x1 - x0) as c_long, (y1 - y0) as c_long);
+            let row = row + seed as usize;
+            let (nx, ny) = (x1 - x0, y1 - y0);
             if bitpix == -32 {
                 rice_tile::<f32>(&raw, row, nx, ny, level)
             } else {
@@ -629,73 +456,43 @@ fn gzip(data: &[u8], level: u32) -> Result<Vec<u8>> {
 
 fn rice_tile<T: TileFloat>(
     raw: &[u8],
-    row: c_long,
-    nx: c_long,
-    ny: c_long,
+    row: usize,
+    nx: usize,
+    ny: usize,
     level: f32,
 ) -> Result<Tile> {
-    let bytepix = (-T::BITPIX) as usize / 8;
-    let mut values: Vec<T> = raw.chunks_exact(bytepix).map(T::from_be).collect();
-    let mut nullcheck = 0;
-    for v in values.iter_mut().filter(|v| v.is_nan()) {
-        *v = T::NULL;
-        nullcheck = 1;
-    }
-    let mut ints: Vec<c_int> = vec![0; values.len()];
-    let (quantised, scale, zero) =
-        unsafe { T::quantize(row, &mut values, nx, ny, nullcheck, level, &mut ints) };
-    match quantised {
-        1 => {
-            let mut packed = vec![0u8; ints.len() * 4 + ints.len() / 8 + 64];
-            let n = unsafe {
-                fits_rcomp(
-                    ints.as_mut_ptr(),
-                    ints.len() as c_int,
-                    packed.as_mut_ptr(),
-                    packed.len() as c_int,
-                    32,
-                )
-            };
-            if n < 0 {
-                return Err(FitsCubeError::Atfits(
-                    "CFITSIO could not Rice-code a tile".into(),
-                ));
-            }
-            packed.truncate(n as usize);
-            Ok(Tile {
-                data: packed,
-                gzip_data: Vec::new(),
-                scale,
-                zero,
-            })
-        }
+    let values: Vec<T> = raw.chunks_exact(size_of::<T>()).map(T::from_be).collect();
+    match quantise(&values, nx, ny, level, row) {
+        Some(tile) => Ok(Tile {
+            data: rice(&tile.values)?,
+            gzip_data: Vec::new(),
+            scale: tile.scale,
+            zero: tile.zero,
+        }),
         // No noise to quantise against (e.g. a constant tile), so store it exactly
-        0 => Ok(Tile {
+        None => Ok(Tile {
             gzip_data: gzip(raw, 6)?,
             ..Tile::default()
         }),
-        status => Err(FitsCubeError::Fits(fitsio::errors::Error::Fits(
-            fitsio::errors::FitsError {
-                status,
-                message: atfits_rs::status_message(status),
-            },
-        ))),
     }
 }
 
-/// Append every HDU of `src` except `skip` to `dst`.
+/// Append every HDU of `src` except `skip`, which has the primary one, to `dst`.
 pub(crate) fn copy_other_hdus(src: &Path, dst: &Path, skip: &[usize]) -> Result<()> {
-    let mut input = FitsFile::open(src)?;
-    let n = hdu_count(&mut input)?;
-    if (0..n).all(|i| skip.contains(&i)) {
-        return Ok(());
-    }
-    let mut output = FitsFile::edit(dst)?;
-    let mut status = 0;
-    for i in (0..n).filter(|i| !skip.contains(i)) {
-        input.hdu(i)?;
-        unsafe { sys::ffcopy(input.as_raw(), output.as_raw(), 0, &mut status) };
-        check_status(status)?;
+    let fptr = FitsFile::open(src)?;
+    let mut input = open_input(src)?;
+    let mut output = File::options().append(true).open(dst)?;
+    for (i, hdu) in fptr.parsed()?.iter().enumerate() {
+        if skip.contains(&i) {
+            continue;
+        }
+        let len = hdu.data_start - hdu.header_start + hdu.data_len;
+        input.seek(SeekFrom::Start(hdu.header_start as u64))?;
+        let copied = std::io::copy(&mut (&mut input).take(len as u64), &mut output)?;
+        if copied < len as u64 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        output.write_all(&vec![0u8; (2880 - len % 2880) % 2880])?;
     }
     Ok(())
 }
@@ -729,18 +526,6 @@ mod tests {
     fn shuffle_groups_bytes() {
         let rows: [&[u8]; 2] = [&[1, 2, 3, 4], &[5, 6]];
         assert_eq!(shuffle(rows.into_iter(), 6, 2), vec![1, 3, 5, 2, 4, 6]);
-    }
-
-    #[test]
-    fn cards_are_fixed_format() {
-        let c = card("NAXIS1", CardValue::Int(48));
-        assert_eq!(&c[..30], b"NAXIS1  =                   48");
-        let c = card("TFORM1", CardValue::Str("1QB(12)"));
-        assert_eq!(&c[..20], b"TFORM1  = '1QB(12) '");
-        assert_eq!(
-            card("ZVAL3", CardValue::Float(4.0))[..30],
-            *b"ZVAL3   =                  4.0"
-        );
     }
 
     #[test]

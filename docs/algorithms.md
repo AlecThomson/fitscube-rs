@@ -144,7 +144,7 @@ more than one plane.
   after it. Tiles are bands of 64 full-width rows.
   - `tile-gzip` (GZIP_2) is lossless.
   - `tile-rice` (RICE_1) first quantises each tile to `--quantize-level` steps
-    per noise sigma, with CFITSIO's own quantiser and subtractive dithering.
+    per noise sigma, with CFITSIO's quantisation and subtractive dithering.
     Blank pixels stay blank. A tile with no noise, such as a constant one, is
     stored exactly instead.
 
@@ -158,7 +158,7 @@ cube that changed (for instance by being quantised once already) is dithered
 afresh.
 
 `tile-rice` values differ slightly from fitscube's. astropy fills blank pixels
-before it estimates the noise of a tile, while CFITSIO skips them, so the two
+before it estimates the noise of a tile, while `fitscubers` skips them, so the two
 pick slightly different quantisation steps. The error is the same size, about
 `sigma / quantize_level / sqrt(12)`.
 

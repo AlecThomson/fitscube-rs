@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use fitscube_rs::combine::{CombineOptions, combine_fits};
 use fitscube_rs::error::FitsCubeError;
-use fitsio::FitsFile;
-use fitsio::images::{ImageDescription, ImageType};
+use fitsio_pure::compat::FitsFile;
+use fitsio_pure::compat::images::{ImageDescription, ImageType};
 use hifitime::Epoch;
 
 /// FITS Stokes codes (FITS WCS paper III, table 7).
@@ -118,12 +118,12 @@ fn check_pair(time_domain_mode: bool, first: &[&str], second: &[&str], expected:
     let (out_cube, result) = combine_pair(dir.path(), time_domain_mode, first, second);
     result.unwrap_or_else(|e| panic!("{first:?} + {second:?} failed: {e}"));
 
-    let mut f = FitsFile::open(out_cube.to_string_lossy().as_ref()).unwrap();
+    let f = FitsFile::open(out_cube.to_string_lossy().as_ref()).unwrap();
     let hdu = f.primary_hdu().unwrap();
-    let n_axes: usize = hdu.read_key::<i64>(&mut f, "NAXIS").unwrap() as usize;
+    let n_axes: usize = hdu.read_key::<i64>(&f, "NAXIS").unwrap() as usize;
     let ctypes: Vec<String> = (1..=n_axes)
         .map(|n| {
-            let ctype: String = hdu.read_key(&mut f, &format!("CTYPE{n}")).unwrap();
+            let ctype: String = hdu.read_key(&f, &format!("CTYPE{n}")).unwrap();
             ctype.split('-').next().unwrap().to_string()
         })
         .collect();
@@ -132,7 +132,7 @@ fn check_pair(time_domain_mode: bool, first: &[&str], second: &[&str], expected:
     let combine_ctype = if time_domain_mode { "TIME" } else { "FREQ" };
     let combine_axis = ctypes.iter().position(|c| c == combine_ctype).unwrap() + 1;
     let naxes: Vec<i64> = (1..=n_axes)
-        .map(|n| hdu.read_key(&mut f, &format!("NAXIS{n}")).unwrap())
+        .map(|n| hdu.read_key(&f, &format!("NAXIS{n}")).unwrap())
         .collect();
     let expected_naxes: Vec<i64> = ctypes
         .iter()
@@ -147,15 +147,13 @@ fn check_pair(time_domain_mode: bool, first: &[&str], second: &[&str], expected:
 
     if let Some(code) = first.iter().find_map(|axis| stokes_code(axis)) {
         let stokes_axis = ctypes.iter().position(|c| c == "STOKES").unwrap() + 1;
-        let crval: f64 = hdu
-            .read_key(&mut f, &format!("CRVAL{stokes_axis}"))
-            .unwrap();
+        let crval: f64 = hdu.read_key(&f, &format!("CRVAL{stokes_axis}")).unwrap();
         assert_eq!(crval, code, "{first:?} + {second:?}");
     }
 
     // Every non-celestial axis but the combine axis has length one, so plane i
     // along the combine axis is simply the i-th block of 100 pixels.
-    let data: Vec<f64> = hdu.read_image(&mut f).unwrap();
+    let data: Vec<f64> = hdu.read_image(&f).unwrap();
     assert_eq!(data.len(), 200);
     assert!(
         data[..100].iter().all(|&v| v == 0.0),
@@ -167,10 +165,10 @@ fn check_pair(time_domain_mode: bool, first: &[&str], second: &[&str], expected:
     );
 
     let beams = f.hdu("BEAMS").unwrap();
-    assert_eq!(beams.read_key::<i64>(&mut f, "NCHAN").unwrap(), 2);
-    assert_eq!(beams.read_key::<i64>(&mut f, "NPOL").unwrap(), 1);
-    let chan: Vec<i32> = beams.read_col(&mut f, "CHAN").unwrap();
-    let pol: Vec<i32> = beams.read_col(&mut f, "POL").unwrap();
+    assert_eq!(beams.read_key::<i64>(&f, "NCHAN").unwrap(), 2);
+    assert_eq!(beams.read_key::<i64>(&f, "NPOL").unwrap(), 1);
+    let chan: Vec<i32> = beams.read_col(&f, "CHAN").unwrap();
+    let pol: Vec<i32> = beams.read_col(&f, "POL").unwrap();
     assert_eq!(chan, vec![0, 1], "{first:?} + {second:?}");
     assert_eq!(pol, vec![0, 0], "{first:?} + {second:?}");
 }

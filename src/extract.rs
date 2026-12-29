@@ -6,21 +6,20 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use atfits_rs::raw::{Pixel, as_bytes, disable_scaling, read_pixels, swap_to_be};
-use atfits_rs::{
-    HeaderGeom, TargetAxis, delete_key, extract_header_layout, key_bool, update_key_f64,
-    update_key_i64,
-};
-use fitsio::FitsFile;
+use fitsio_pure::compat::FitsFile;
+use fitsio_pure::hdu::Hdu;
+use fitsio_pure::header::Header;
+use fitsio_pure::value::Value;
 use rayon::prelude::*;
 
 use crate::beams::{Beam, read_beam_table};
 use crate::combine::{check_exists, in_pool};
 use crate::error::{FitsCubeError, Result};
-use crate::header::plain_header;
+use crate::header::{image_header, keep_card, key_bool};
+use crate::input::{Input, open_input, plain_image, read_stored};
 use crate::partial::{partial_file, same_file};
-use crate::pixels::with_pixel_type;
-use crate::wcs::{find_axis, world};
+use crate::pixels::bbox_ranges;
+use crate::wcs::{TargetAxis, find_axis, world};
 
 /// Which plane of which HDU to extract, and where to.
 #[derive(Debug, Clone, Default)]
@@ -104,8 +103,9 @@ pub fn extract_plane_from_cube(cube: &Path, opts: &ExtractOptions) -> Result<Pat
         .output_path
         .clone()
         .unwrap_or_else(|| default_output_path(cube, target.output_name, target.axis_index));
-    let (mut fptr, source) = Cube::open(cube, opts.hdu_index, target.axis_name)?;
-    source.write_plane(&mut fptr, target.axis_index, &out_path, opts.overwrite)?;
+    let source = Cube::open(cube, opts.hdu_index, target.axis_name)?;
+    let mut input = open_input(cube)?;
+    source.write_plane(&mut *input, target.axis_index, &out_path, opts.overwrite)?;
     Ok(out_path)
 }
 
@@ -115,7 +115,7 @@ pub fn extract_plane_from_cube(cube: &Path, opts: &ExtractOptions) -> Result<Pat
 /// plane. The cube and its beam table are read once, rather than once per plane.
 pub fn extract_planes_from_cube(cube: &Path, opts: &ExtractPlanesOptions) -> Result<Vec<PathBuf>> {
     let (axis_name, output_name) = find_plane_axis(cube, opts.hdu_index)?;
-    let (_, source) = Cube::open(cube, opts.hdu_index, axis_name)?;
+    let source = Cube::open(cube, opts.hdu_index, axis_name)?;
     let n = source.n_planes();
     let out_paths = match &opts.output_paths {
         None => (0..n)
@@ -140,12 +140,12 @@ pub fn extract_planes_from_cube(cube: &Path, opts: &ExtractPlanesOptions) -> Res
     in_pool(pool.as_ref(), || {
         out_paths.par_iter().enumerate().try_for_each_init(
             || None,
-            |fptr: &mut Option<FitsFile>, (i, out)| {
-                let fptr = match fptr {
-                    Some(fptr) => fptr,
-                    None => fptr.insert(source.reopen()?),
+            |input: &mut Option<Box<dyn Input>>, (i, out)| {
+                let input = match input {
+                    Some(input) => input,
+                    None => input.insert(open_input(cube)?),
                 };
-                source.write_plane(fptr, i, out, opts.overwrite)
+                source.write_plane(&mut **input, i, out, opts.overwrite)
             },
         )
     })?;
@@ -156,12 +156,12 @@ pub fn extract_planes_from_cube(cube: &Path, opts: &ExtractPlanesOptions) -> Res
 /// plane (a time cube made from images keeps their one-plane FREQ axis).
 fn find_plane_axis(cube: &Path, hdu_index: usize) -> Result<(&'static str, &'static str)> {
     check_exists(cube)?;
-    let mut fptr = FitsFile::open(cube)?;
-    fptr.hdu(hdu_index)?;
-    let dims = HeaderGeom::from_file(&mut fptr)?.dims;
+    let fptr = FitsFile::open(cube)?;
+    let hdu = fptr.hdu(hdu_index)?;
+    let (_, dims) = plain_image(&fptr.parsed()?.hdus[hdu_index])?;
     let mut found = Vec::new();
     for (axis_name, output_name) in [("FREQ", "channel"), ("TIME", "timestep")] {
-        if let Some(axis) = find_axis(&mut fptr, axis_name)? {
+        if let Some(axis) = find_axis(&fptr, &hdu, dims.len(), axis_name)? {
             found.push((axis_name, output_name, dims[axis.fits_idx - 1]));
         }
     }
@@ -181,59 +181,55 @@ fn find_plane_axis(cube: &Path, hdu_index: usize) -> Result<(&'static str, &'sta
 /// The parts of a cube that every extracted plane needs.
 struct Cube {
     path: PathBuf,
-    hdu_index: usize,
-    geom: HeaderGeom,
+    hdu: Hdu,
+    /// The header of one plane, but for its place along the axis and its beam.
+    plane_header: Header,
+    dims: Vec<usize>,
     axis: TargetAxis,
-    /// The header says beams are in a table (CASAMBM).
-    casambm: bool,
     beams: Option<Vec<Beam>>,
 }
 
 impl Cube {
-    fn open(path: &Path, hdu_index: usize, axis_name: &str) -> Result<(FitsFile, Self)> {
+    fn open(path: &Path, hdu_index: usize, axis_name: &str) -> Result<Self> {
         check_exists(path)?;
-        let mut fptr = FitsFile::open(path)?;
-        fptr.hdu(hdu_index)?;
-        let geom = HeaderGeom::from_file(&mut fptr)?;
-        let axis = find_axis(&mut fptr, axis_name)?.ok_or_else(|| {
+        let fptr = FitsFile::open(path)?;
+        let image = fptr.hdu(hdu_index)?;
+        let hdu = fptr.parsed()?.hdus[hdu_index].clone();
+        let (bitpix, dims) = plain_image(&hdu)?;
+        let axis = find_axis(&fptr, &image, dims.len(), axis_name)?.ok_or_else(|| {
             FitsCubeError::TargetAxisMissing(format!("Did not find the {axis_name} axis"))
         })?;
-        let casambm = key_bool(&mut fptr, "CASAMBM")?.unwrap_or(false);
+        let casambm = key_bool(&fptr, &image, "CASAMBM")?.unwrap_or(false);
         let beams = if casambm {
-            let beams = read_beam_table(&mut fptr)?;
+            let beams = read_beam_table(&fptr)?;
             if beams.is_none() {
                 tracing::warn!("{} sets CASAMBM but has no BEAMS table", path.display());
             }
-            fptr.hdu(hdu_index)?;
             beams
         } else {
             None
         };
-        let cube = Self {
+        let mut plane_dims = dims.to_vec();
+        plane_dims[axis.fits_idx - 1] = 1;
+        let keep = |name: &str| keep_card(name, bitpix) && !(casambm && name == "CASAMBM");
+        Ok(Self {
             path: path.to_path_buf(),
-            hdu_index,
-            geom,
+            plane_header: image_header(bitpix, &plane_dims, &fptr, &image, keep)?,
+            dims: dims.to_vec(),
+            hdu,
             axis,
-            casambm,
             beams,
-        };
-        Ok((fptr, cube))
-    }
-
-    fn reopen(&self) -> Result<FitsFile> {
-        let mut fptr = FitsFile::open(&self.path)?;
-        fptr.hdu(self.hdu_index)?;
-        Ok(fptr)
+        })
     }
 
     fn n_planes(&self) -> usize {
-        self.geom.dims[self.axis.fits_idx - 1]
+        self.dims[self.axis.fits_idx - 1]
     }
 
-    /// Write plane `index` to `out`, read through `fptr`.
+    /// Write plane `index` to `out`, read through `input`.
     fn write_plane(
         &self,
-        fptr: &mut FitsFile,
+        input: &mut dyn Input,
         index: usize,
         out: &Path,
         overwrite: bool,
@@ -262,10 +258,7 @@ impl Cube {
             }
         }
         let partial = partial_file(out)?;
-        with_pixel_type!(
-            self.geom.bitpix,
-            copy_plane(self, fptr, index, beam, &partial)
-        )?;
+        copy_plane(self, input, index, beam, &partial)?;
         partial.persist(out).map_err(|e| e.error)?;
         Ok(())
     }
@@ -273,42 +266,36 @@ impl Cube {
 
 /// Copy plane `index` of the cube open at `src`, with the cube's header
 /// adjusted for one plane, into a new file at `path`.
-fn copy_plane<T: Pixel>(
+fn copy_plane(
     cube: &Cube,
-    src: &mut FitsFile,
+    src: &mut dyn Input,
     index: usize,
     beam: Option<Beam>,
     path: &Path,
 ) -> Result<()> {
     let fi = cube.axis.fits_idx;
-    let mut ranges: Vec<(usize, usize)> = cube.geom.dims.iter().map(|&n| (0, n)).collect();
-    ranges[fi - 1] = (index, index + 1);
-    let mut plane: Vec<T> = Vec::new();
+    let mut ranges = bbox_ranges(&cube.dims, None);
+    ranges[fi - 1] = index..index + 1;
     // Stored values are copied as they are, under the cube's BSCALE and BZERO
-    disable_scaling(src)?;
-    read_pixels(src, Some(&ranges), None, &mut plane)?;
+    let mut plane = Vec::new();
+    read_stored(src, &cube.hdu, &ranges, &mut plane)?;
 
-    let mut dims = cube.geom.dims.clone();
-    dims[fi - 1] = 1;
-    let mut header = plain_header(src, cube.geom.bitpix, &dims)?;
-    update_key_i64(&mut header, &format!("CRPIX{fi}"), 1)?;
-    update_key_f64(&mut header, &format!("CRVAL{fi}"), world(&cube.axis, index))?;
+    let mut header = cube.plane_header.clone();
+    header.set(&format!("CRPIX{fi}"), Value::Integer(1))?;
+    header.set(
+        &format!("CRVAL{fi}"),
+        Value::Float(world(&cube.axis, index)),
+    )?;
     if let Some(b) = beam {
-        update_key_f64(&mut header, "BMAJ", b.major_deg)?;
-        update_key_f64(&mut header, "BMIN", b.minor_deg)?;
-        update_key_f64(&mut header, "BPA", b.pa_deg)?;
+        header.set("BMAJ", Value::Float(b.major_deg))?;
+        header.set("BMIN", Value::Float(b.minor_deg))?;
+        header.set("BPA", Value::Float(b.pa_deg))?;
     }
-    if cube.casambm {
-        delete_key(&mut header, "CASAMBM")?;
-    }
-    let layout = extract_header_layout(&mut header, &dims)?;
 
-    swap_to_be(&mut plane);
-    let data = as_bytes(&plane);
     let mut out = File::create(path)?;
-    out.write_all(&layout.header)?;
-    out.write_all(data)?;
-    out.write_all(&vec![0u8; (2880 - data.len() % 2880) % 2880])?;
+    out.write_all(&header.to_bytes()?)?;
+    out.write_all(&plane)?;
+    out.write_all(&vec![0u8; (2880 - plane.len() % 2880) % 2880])?;
     Ok(())
 }
 
