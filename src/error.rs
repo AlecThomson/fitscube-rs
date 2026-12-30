@@ -7,7 +7,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum FitsCubeError {
     #[error("FITS I/O error: {0}")]
-    Fits(#[from] fitsio::errors::Error),
+    Fits(#[from] fitsio_pure::compat::errors::Error),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -15,9 +15,9 @@ pub enum FitsCubeError {
     #[error("thread pool: {0}")]
     ThreadPool(#[from] rayon::ThreadPoolBuildError),
 
-    /// Error from an atfits-rs helper with no closer match here.
+    /// A FITS problem with no closer match here.
     #[error("{0}")]
-    Atfits(String),
+    Other(String),
 
     #[error("missing header keyword: {0}")]
     MissingKeyword(String),
@@ -122,17 +122,9 @@ pub enum FitsCubeError {
     Cancelled,
 }
 
-impl From<atfits_rs::AtfitsError> for FitsCubeError {
-    fn from(e: atfits_rs::AtfitsError) -> Self {
-        use atfits_rs::AtfitsError as A;
-        match e {
-            A::Fits(e) => Self::Fits(e),
-            A::Io(e) => Self::Io(e),
-            A::MissingKeyword(s) => Self::MissingKeyword(s),
-            A::TargetAxisMissing(s) => Self::TargetAxisMissing(s),
-            A::UnsupportedNaxis(n) => Self::UnsupportedNaxis(n),
-            A::Other(s) => Self::Atfits(s),
-        }
+impl From<fitsio_pure::Error> for FitsCubeError {
+    fn from(e: fitsio_pure::Error) -> Self {
+        Self::Fits(e.into())
     }
 }
 

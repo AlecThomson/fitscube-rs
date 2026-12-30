@@ -2,14 +2,16 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use atfits_rs::{key_bool, key_f64, key_i64, update_key_logical, update_key_str};
 use fitscube_rs::compress::{
     CompressMethod, CompressOptions, DecompressOptions, compress_cube, decompress_cube,
 };
 use fitscube_rs::error::FitsCubeError;
-use fitsio::FitsFile;
-use fitsio::images::{ImageDescription, ImageType};
-use fitsio::tables::{ColumnDataType, ColumnDescription};
+use fitsio_pure::compat::FitsFile;
+use fitsio_pure::compat::headers::ReadsKey;
+use fitsio_pure::compat::images::{ImageDescription, ImageType};
+use fitsio_pure::compat::tables::{ColumnDataType, ColumnDescription};
+use fitsio_pure::image::{Blank, Region};
+use fitsio_pure::stream::FitsReader;
 
 const SIGMA: f32 = 1e-3;
 
@@ -76,37 +78,26 @@ fn cube(dir: &Path) -> (PathBuf, Vec<f32>) {
     (path, data)
 }
 
-/// Pixels of image HDU `hdu`, which CFITSIO decompresses if need be.
+/// Pixels of image HDU `hdu`, decompressed if need be.
 fn read_image(path: &Path, hdu: usize) -> Vec<f32> {
-    let mut f = FitsFile::open(path).unwrap();
-    f.hdu(hdu).unwrap();
-    // CFITSIO 3.49 fails to decompress a read spanning planes of a 4D cube, so
-    // read a plane at a time
-    let shape = atfits_rs::image_shape(&mut f).unwrap();
-    let mut out = Vec::new();
-    for plane in 0..shape[2..].iter().product() {
-        let mut ranges: Vec<_> = shape.iter().map(|&n| (0, n)).collect();
-        let mut rest = plane;
-        for (axis, &n) in shape.iter().enumerate().skip(2) {
-            ranges[axis] = (rest % n, rest % n + 1);
-            rest /= n;
-        }
-        let mut buf = Vec::new();
-        atfits_rs::read_pixels(&mut f, Some(&ranges), Some(f32::NAN), &mut buf).unwrap();
-        out.extend(buf);
+    let mut f = FitsReader::open(path).unwrap();
+    for _ in 0..=hdu {
+        f.next_hdu().unwrap();
     }
-    out
+    f.read_physical(&Region::Whole, Blank::Nan).unwrap()
 }
 
 fn read_beams(path: &Path) -> Vec<f32> {
-    let mut f = FitsFile::open(path).unwrap();
-    f.hdu("BEAMS").unwrap().read_col(&mut f, "BMAJ").unwrap()
+    let f = FitsFile::open(path).unwrap();
+    f.hdu("BEAMS").unwrap().read_col(&f, "BMAJ").unwrap()
 }
 
-fn raw_key_i64(path: &Path, hdu: usize, key: &str) -> Option<i64> {
-    let mut f = FitsFile::open(path).unwrap();
-    f.hdu(hdu).unwrap();
-    key_i64(&mut f, key).unwrap()
+/// A keyword of HDU `hdu`, or `None` if it is absent.
+fn read_key<T: ReadsKey>(path: &Path, hdu: usize, key: &str) -> Option<T> {
+    let f = FitsFile::open(path).unwrap();
+    let hdu = f.hdu(hdu).unwrap();
+    hdu.read_key::<String>(&f, key).ok()?;
+    Some(hdu.read_key(&f, key).unwrap())
 }
 
 fn options(method: CompressMethod) -> CompressOptions {
@@ -166,16 +157,12 @@ fn tile_rice_error_is_a_fraction_of_the_noise() {
     let compressed = compress_cube(&path, &options(CompressMethod::TileRice)).unwrap();
     let got = read_image(&compressed, 1);
 
-    let mut f = FitsFile::open(&compressed).unwrap();
-    f.hdu(1).unwrap();
     assert_eq!(
-        atfits_rs::key_string(&mut f, "BUNIT").unwrap().as_deref(),
+        read_key::<String>(&compressed, 1, "BUNIT").as_deref(),
         Some("Jy/beam")
     );
     assert_eq!(
-        atfits_rs::key_string(&mut f, "ZQUANTIZ")
-            .unwrap()
-            .as_deref(),
+        read_key::<String>(&compressed, 1, "ZQUANTIZ").as_deref(),
         Some("SUBTRACTIVE_DITHER_2")
     );
 
@@ -208,9 +195,9 @@ fn three_axis_cubes_compress() {
     let compressed = compress_cube(&path, &options(CompressMethod::TileGzip)).unwrap();
     assert!(same(&read_image(&compressed, 1), &data));
     // Bands of 64 full-width rows
-    assert_eq!(raw_key_i64(&compressed, 1, "ZTILE1"), Some(30));
-    assert_eq!(raw_key_i64(&compressed, 1, "ZTILE2"), Some(64));
-    assert_eq!(raw_key_i64(&compressed, 1, "NAXIS2"), Some(8));
+    assert_eq!(read_key::<i64>(&compressed, 1, "ZTILE1"), Some(30));
+    assert_eq!(read_key::<i64>(&compressed, 1, "ZTILE2"), Some(64));
+    assert_eq!(read_key::<i64>(&compressed, 1, "NAXIS2"), Some(8));
 }
 
 #[test]
@@ -347,10 +334,8 @@ fn requantizing_a_lossy_cube_is_refused() {
     let compressed = compress_cube(&path, &options(CompressMethod::TileRice)).unwrap();
     let restored = decompress_cube(&compressed, &remove).unwrap();
     let lossy = read_image(&restored, 0);
-    let mut f = FitsFile::open(&restored).unwrap();
-    assert_eq!(key_bool(&mut f, "FCLOSSY").unwrap(), Some(true));
-    assert_eq!(key_f64(&mut f, "FCQLEVEL").unwrap(), Some(4.0));
-    drop(f);
+    assert_eq!(read_key(&restored, 0, "FCLOSSY"), Some(true));
+    assert_eq!(read_key(&restored, 0, "FCQLEVEL"), Some(4.0));
 
     let err = compress_cube(&restored, &options(CompressMethod::TileRice)).unwrap_err();
     assert!(err.to_string().contains("already quantized"), "{err}");
@@ -360,10 +345,8 @@ fn requantizing_a_lossy_cube_is_refused() {
     assert!(same(&read_image(&lossless, 1), &lossy));
 
     let restored = decompress_cube(&lossless, &remove).unwrap();
-    let mut f = FitsFile::open(&restored).unwrap();
     // Still marked: decompressing GZIP_2 neither adds nor drops the mark
-    assert_eq!(key_bool(&mut f, "FCLOSSY").unwrap(), Some(true));
-    drop(f);
+    assert_eq!(read_key(&restored, 0, "FCLOSSY"), Some(true));
     let opts = CompressOptions {
         allow_requantize: true,
         ..options(CompressMethod::TileRice)
@@ -376,7 +359,7 @@ fn requantizing_dithers_afresh() {
     let dir = tempfile::tempdir().unwrap();
     let (path, _) = cube(dir.path());
     let first = compress_cube(&path, &options(CompressMethod::TileRice)).unwrap();
-    let seed = raw_key_i64(&first, 1, "ZDITHER0").unwrap();
+    let seed = read_key::<i64>(&first, 1, "ZDITHER0").unwrap();
     assert!((1..=10000).contains(&seed));
 
     let restored = decompress_cube(
@@ -392,7 +375,7 @@ fn requantizing_dithers_afresh() {
         ..options(CompressMethod::TileRice)
     };
     let second = compress_cube(&restored, &opts).unwrap();
-    assert_ne!(raw_key_i64(&second, 1, "ZDITHER0").unwrap(), seed);
+    assert_ne!(read_key::<i64>(&second, 1, "ZDITHER0").unwrap(), seed);
 }
 
 #[test]
@@ -400,17 +383,17 @@ fn user_cards_survive_and_reserved_ones_do_not_clash() {
     let dir = tempfile::tempdir().unwrap();
     let (path, _) = cube(dir.path());
     let mut f = FitsFile::edit(&path).unwrap();
-    update_key_str(&mut f, "OBJECT", "it's a test").unwrap();
-    update_key_logical(&mut f, "ZIMAGE", false).unwrap();
+    let hdu = f.primary_hdu().unwrap();
+    hdu.write_key(&mut f, "OBJECT", "it's a test").unwrap();
+    hdu.write_key(&mut f, "ZIMAGE", false).unwrap();
     drop(f);
     let compressed = compress_cube(&path, &options(CompressMethod::TileGzip)).unwrap();
     let restored = decompress_cube(&compressed, &DecompressOptions::default()).unwrap();
-    let mut f = FitsFile::open(&restored).unwrap();
     assert_eq!(
-        atfits_rs::key_string(&mut f, "OBJECT").unwrap().as_deref(),
+        read_key::<String>(&restored, 0, "OBJECT").as_deref(),
         Some("it's a test")
     );
-    assert_eq!(key_bool(&mut f, "FCLOSSY").unwrap(), None);
+    assert_eq!(read_key::<bool>(&restored, 0, "FCLOSSY"), None);
 }
 
 #[test]
@@ -463,7 +446,7 @@ fn table_header_never_grows_past_its_placeholder() {
             let hdu = f.primary_hdu().unwrap();
             hdu.write_image(&mut f, &data).unwrap();
             for i in 0..extra_cards {
-                atfits_rs::write_comment(&mut f, &format!("padding {i}")).unwrap();
+                hdu.write_comment(&mut f, &format!("padding {i}")).unwrap();
             }
             drop(f);
 

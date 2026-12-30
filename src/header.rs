@@ -1,106 +1,60 @@
-//! Image headers built from the cards of any image HDU, plain or tile-compressed.
-use std::ffi::{CStr, c_char, c_int};
-
-use atfits_rs::{is_scaling_keyword, is_structural_keyword, key_i64, update_key_i64};
-use fitsio::FitsFile;
-use fitsio::errors::check_status;
-use fitsio::sys::{self, LONGLONG};
+//! FITS headers: reading keywords, and starting the header of an output image
+//! from that of an input.
+use fitsio_pure::compat::errors::Error;
+use fitsio_pure::compat::hdu::FitsHdu;
+use fitsio_pure::compat::headers::ReadsKey;
+use fitsio_pure::compat::{FitsFile, sys};
+use fitsio_pure::header::{Header, KeywordClass};
 
 use crate::error::{FitsCubeError, Result};
 
-/// The cards of the current header that describe the image rather than its
-/// storage, plain or compressed. BSCALE, BZERO and BLANK are kept if `scaling`.
-pub(crate) fn user_cards(fptr: &mut FitsFile, scaling: bool) -> Result<Vec<u8>> {
-    let mut status = 0;
-    let mut nkeys: c_int = 0;
-    unsafe { sys::ffghsp(fptr.as_raw(), &mut nkeys, std::ptr::null_mut(), &mut status) };
-    check_status(status)?;
-    let mut cards = Vec::new();
-    let mut card = [0 as c_char; 81];
-    for i in 1..=nkeys {
-        unsafe { sys::ffgrec(fptr.as_raw(), i, card.as_mut_ptr(), &mut status) };
-        check_status(status)?;
-        let text = unsafe { CStr::from_ptr(card.as_ptr()) }.to_bytes();
-        let name = card_name(text);
-        if keep_card(name) || (scaling && is_scaling_keyword(name)) {
-            cards.extend_from_slice(&pad_card(text));
-        }
+/// Read a keyword of `hdu`, or `None` if it is absent.
+pub(crate) fn key<T: ReadsKey>(fptr: &FitsFile, hdu: &FitsHdu, name: &str) -> Result<Option<T>> {
+    match hdu.read_key(fptr, name) {
+        Err(Error::Fits(e)) if e.status == sys::KEY_NO_EXIST as i32 => Ok(None),
+        r => Ok(Some(r?)),
     }
-    Ok(cards)
 }
 
-/// A new in-memory primary image of `bitpix` and `dims` with the cards of the
-/// current image HDU of `fptr`, which may be tile-compressed.
-pub(crate) fn plain_header(fptr: &mut FitsFile, bitpix: i64, dims: &[usize]) -> Result<FitsFile> {
-    // Not CFITSIO's ffcnvthdr2str, which writes the whole image into memory
-    let cards = user_cards(fptr, bitpix > 0)?;
-    let mut status = 0;
-    let mut raw: *mut sys::fitsfile = std::ptr::null_mut();
-    unsafe { sys::ffinit(&mut raw, c"mem://".as_ptr(), &mut status) };
-    check_status(status)?;
-    let mut header = unsafe { FitsFile::from_raw(raw, fitsio::FileOpenMode::READWRITE)? };
-    let mut naxes: Vec<LONGLONG> = vec![1; dims.len()];
-    unsafe {
-        sys::ffcrimll(
-            header.as_raw(),
-            bitpix as c_int,
-            naxes.len() as c_int,
-            naxes.as_mut_ptr(),
-            &mut status,
-        )
+/// A keyword as a flag, or `None` if it is absent. Some writers give a string
+/// such as "T" or "TRUE" instead of a logical.
+pub(crate) fn key_bool(fptr: &FitsFile, hdu: &FitsHdu, name: &str) -> Result<Option<bool>> {
+    let Some(text) = key::<String>(fptr, hdu, name)? else {
+        return Ok(None);
     };
-    check_status(status)?;
-    for card in cards.chunks(80) {
-        let card =
-            std::ffi::CString::new(card).map_err(|e| FitsCubeError::Atfits(e.to_string()))?;
-        unsafe { sys::ffprec(header.as_raw(), card.as_ptr(), &mut status) };
-        check_status(status)?;
+    match text.trim().to_ascii_uppercase().as_str() {
+        "T" | "TRUE" => Ok(Some(true)),
+        "F" | "FALSE" => Ok(Some(false)),
+        _ => Err(FitsCubeError::Other(format!(
+            "{name} = {text} is not a logical"
+        ))),
     }
-    if bitpix > 0
-        && let Some(blank) = key_i64(fptr, "ZBLANK")?
-    {
-        update_key_i64(&mut header, "BLANK", blank)?;
-    }
-    // Re-read the header so CFITSIO applies any copied BSCALE/BZERO/BLANK
-    unsafe { sys::ffrdef(header.as_raw(), &mut status) };
-    check_status(status)?;
+}
+
+/// The header of a new primary image of shape `dims` (`dims[0]` = NAXIS1), with
+/// the cards of `hdu` whose keyword `keep` accepts, as they are written there.
+pub(crate) fn image_header(
+    bitpix: i64,
+    dims: &[usize],
+    fptr: &FitsFile,
+    hdu: &FitsHdu,
+    keep: impl FnMut(&str) -> bool,
+) -> Result<Header> {
+    let mut header = Header::primary(bitpix, dims)?;
+    let mut cards = hdu.read_header(fptr)?;
+    cards.retain(keep);
+    header.append(&cards);
     Ok(header)
 }
 
-/// Whether a card describes the image rather than how it is stored.
-pub(crate) fn keep_card(name: &str) -> bool {
-    let reserved = [
-        "ZIMAGE", "ZSIMPLE", "ZEXTEND", "ZBITPIX", "ZCMPTYPE", "ZQUANTIZ", "ZDITHER0", "ZBLANK",
-        "ZSCALE", "ZZERO", "ZTENSION", "ZPCOUNT", "ZGCOUNT", "ZHECKSUM", "ZDATASUM", "XTENSION",
-        "EXTNAME", "TFIELDS", "THEAP", "CHECKSUM", "DATASUM",
-    ];
-    let numbered = [
-        "ZNAXIS", "ZTILE", "ZNAME", "ZVAL", "TTYPE", "TFORM", "TUNIT", "TDIM", "TNULL", "TSCAL",
-        "TZERO", "TDISP",
-    ];
-    !(is_structural_keyword(name)
-        || is_scaling_keyword(name)
-        || reserved.contains(&name)
-        || numbered.iter().any(|p| {
-            name.strip_prefix(p)
-                .is_some_and(|n| n.bytes().all(|c| c.is_ascii_digit()))
-        }))
-}
-
-/// Keyword name of a card: the text before the first space or `=`.
-fn card_name(card: &[u8]) -> &str {
-    let end = card
-        .iter()
-        .position(|&b| b == b' ' || b == b'=')
-        .unwrap_or(card.len());
-    std::str::from_utf8(&card[..end]).unwrap_or("")
-}
-
-pub(crate) fn pad_card(text: &[u8]) -> [u8; 80] {
-    let mut card = [b' '; 80];
-    let n = text.len().min(80);
-    card[..n].copy_from_slice(&text[..n]);
-    card
+/// Whether a card describes the image rather than how it is stored. BSCALE,
+/// BZERO and BLANK do in an integer image.
+pub(crate) fn keep_card(name: &str, bitpix: i64) -> bool {
+    match KeywordClass::of(name) {
+        KeywordClass::Other => name != "EXTNAME",
+        KeywordClass::Scaling => bitpix > 0 && name.starts_with('B'),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -109,12 +63,15 @@ mod tests {
 
     #[test]
     fn keeps_user_cards_only() {
-        assert!(keep_card("BUNIT"));
-        assert!(keep_card("HISTORY"));
-        assert!(keep_card("ZOOM"));
-        assert!(!keep_card("NAXIS3"));
-        assert!(!keep_card("ZNAXIS2"));
-        assert!(!keep_card("BSCALE"));
-        assert!(!keep_card("CHECKSUM"));
+        assert!(keep_card("BUNIT", -32));
+        assert!(keep_card("HISTORY", -32));
+        assert!(keep_card("ZOOM", -32));
+        assert!(!keep_card("NAXIS3", -32));
+        assert!(!keep_card("ZNAXIS2", -32));
+        assert!(!keep_card("BSCALE", -32));
+        assert!(!keep_card("CHECKSUM", -32));
+        assert!(keep_card("BSCALE", 16));
+        assert!(!keep_card("TSCAL1", 16));
+        assert!(!keep_card("EXTNAME", 16));
     }
 }

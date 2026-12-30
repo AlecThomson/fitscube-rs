@@ -4,16 +4,16 @@
 //! and byte-swapped in parallel and written by one thread at their offsets in
 //! a temporary file, which replaces the output once everything is written.
 use std::fs::File;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::sync_channel;
 
-use atfits_rs::raw::{Pixel, as_bytes, disable_scaling, read_pixels, swap_to_be};
-use atfits_rs::{
-    CubeLayout, create_mem_cube, delete_key, extract_header_layout, key_f64, update_key_f64,
-    update_key_i64, update_key_logical, update_key_str, write_comment, write_history,
-};
-use fitsio::FitsFile;
+use bytemuck::Pod;
+use fitsio_pure::compat::FitsFile;
+use fitsio_pure::header::KeywordClass;
+use fitsio_pure::image::{Blank, Physical, Region};
+use fitsio_pure::value::Value;
 use num_traits::Float;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -25,8 +25,10 @@ use crate::checks::{
     read_input_headers,
 };
 use crate::error::{FitsCubeError, Result};
+use crate::header::image_header;
+use crate::input::{open_hdu, open_input, read_stored};
 use crate::partial::{partial_file, same_file};
-use crate::pixels::bbox_ranges;
+use crate::pixels::{bbox_ranges, swap_to_be};
 use crate::progress::{progress_bar, spinner};
 use crate::specs::parse_specs;
 
@@ -149,7 +151,7 @@ pub fn combine_fits(
         bbox: bbox.as_ref(),
         bitpix,
     };
-    let (layout, plane_len) = header.build()?;
+    let (header, plane_len) = header.build()?;
 
     let partial = partial_file(out_cube)?;
     let file = File::options().read(true).write(true).open(&partial)?;
@@ -163,25 +165,22 @@ pub fn combine_fits(
     };
     let writer = CubeWriter {
         file: &file,
-        layout: &layout,
+        header: &header,
         n_chan: channels.inputs.len(),
-        plane_len,
+        plane_bytes: plane_len * bitpix.unsigned_abs() as usize / 8,
         pool,
         progress: options.progress,
     };
     match bitpix {
         -32 => writer.write(|c, buf| source.read_float::<f32>(c, buf))?,
         -64 => writer.write(|c, buf| source.read_float::<f64>(c, buf))?,
-        8 => writer.write(|c, buf| source.read_raw::<u8>(c, buf))?,
-        16 => writer.write(|c, buf| source.read_raw::<i16>(c, buf))?,
-        32 => writer.write(|c, buf| source.read_raw::<i32>(c, buf))?,
-        64 => writer.write(|c, buf| source.read_raw::<i64>(c, buf))?,
+        8 | 16 | 32 | 64 => writer.write(|c, buf| source.read_raw(c, buf))?,
         other => return Err(FitsCubeError::UnsupportedBitpix(other)),
     }
     drop(file);
 
     if varying_beams && let Some(beams) = &channels.beams {
-        let mut fptr = FitsFile::edit(&partial)?;
+        let mut fptr = FitsFile::edit_in_place(&partial)?;
         beams::write_beam_table(&mut fptr, beams, &stokes_idx)?;
     }
     partial.persist(out_cube).map_err(|e| e.error)?;
@@ -197,8 +196,8 @@ fn float_length_to_bitpix(float_length: Option<u8>) -> Result<Option<i64>> {
     }
 }
 
-/// A missing input as an io `NotFound` error, which cfitsio reports only as a
-/// failure to open.
+/// A missing input as an io `NotFound` error, which opening it with
+/// `FitsFile` reports only as a failure to open.
 pub(crate) fn check_exists(path: &Path) -> Result<()> {
     if path.exists() {
         return Ok(());
@@ -409,7 +408,7 @@ struct CubeHeader<'a> {
 
 impl CubeHeader<'_> {
     /// The header bytes, and the number of pixels in one channel.
-    fn build(&self) -> Result<(CubeLayout, usize)> {
+    fn build(&self) -> Result<(Vec<u8>, usize)> {
         let first = self.first;
         let (ctype, unit) = if self.time_domain_mode {
             ("TIME", "s")
@@ -461,7 +460,13 @@ impl CubeHeader<'_> {
             )));
         }
 
-        let mut fptr = create_mem_cube(self.template, self.bitpix, &dims)?;
+        let fptr = FitsFile::open(self.template)?;
+        let keep = |name: &str| match KeywordClass::of(name) {
+            KeywordClass::Structure | KeywordClass::Checksum => false,
+            KeywordClass::Scaling => self.bitpix > 0,
+            _ => true,
+        };
+        let mut header = image_header(self.bitpix, &dims, &fptr, &fptr.primary_hdu()?, keep)?;
         let as_channels = self.ignore_spec || !even_spec;
         let (crval, cdelt) = if as_channels {
             (1.0, 1.0)
@@ -471,19 +476,19 @@ impl CubeHeader<'_> {
         } else {
             (self.specs[0], 1.0)
         };
-        update_key_i64(&mut fptr, &format!("CRPIX{fi}"), 1)?;
-        update_key_f64(&mut fptr, &format!("CRVAL{fi}"), crval)?;
-        update_key_f64(&mut fptr, &format!("CDELT{fi}"), cdelt)?;
+        header.set(&format!("CRPIX{fi}"), Value::Integer(1))?;
+        header.set(&format!("CRVAL{fi}"), Value::Float(crval))?;
+        header.set(&format!("CDELT{fi}"), Value::Float(cdelt))?;
         if as_channels {
-            delete_key(&mut fptr, &format!("CUNIT{fi}"))?;
-            update_key_str(&mut fptr, &format!("CTYPE{fi}"), "CHAN")?;
+            header.remove(&format!("CUNIT{fi}"));
+            header.set(&format!("CTYPE{fi}"), Value::String("CHAN".into()))?;
         } else {
-            update_key_str(&mut fptr, &format!("CUNIT{fi}"), unit)?;
-            update_key_str(&mut fptr, &format!("CTYPE{fi}"), ctype)?;
+            header.set(&format!("CUNIT{fi}"), Value::String(unit.into()))?;
+            header.set(&format!("CTYPE{fi}"), Value::String(ctype.into()))?;
             if let Some(error) = self.spec_error {
-                update_key_f64(&mut fptr, &format!("CSYER{fi}"), error)?;
-                write_history(
-                    &mut fptr,
+                header.set(&format!("CSYER{fi}"), Value::Float(error))?;
+                header.push_text(
+                    "HISTORY",
                     &format!(
                         "fitscube placed the inputs on a regular {ctype} grid. Each is \
                          within CSYER{fi} of its plane."
@@ -493,47 +498,46 @@ impl CubeHeader<'_> {
         }
         // A CD matrix replaces CDELT, so it has to carry the step itself
         if first.has_cd && fi != 1 {
-            update_key_f64(&mut fptr, &format!("CD{fi}_{fi}"), cdelt)?;
+            header.set(&format!("CD{fi}_{fi}"), Value::Float(cdelt))?;
         } else if first.has_pc && fi != 1 {
-            update_key_f64(&mut fptr, &format!("PC{fi}_{fi}"), 1.0)?;
+            header.set(&format!("PC{fi}_{fi}"), Value::Float(1.0))?;
         }
         if self.time_domain_mode {
             // The axis holds UTC MJD seconds, whatever reference the inputs used
             for key in ["JDREF", "JDREFI", "JDREFF", "MJDREFI", "MJDREFF", "DATEREF"] {
-                delete_key(&mut fptr, key)?;
+                header.remove(key);
             }
-            update_key_f64(&mut fptr, "MJDREF", 0.0)?;
-            update_key_str(&mut fptr, "TIMESYS", "UTC")?;
+            header.set("MJDREF", Value::Float(0.0))?;
+            header.set("TIMESYS", Value::String("UTC".into()))?;
         }
 
         if self.varying_beams {
-            update_key_logical(&mut fptr, "CASAMBM", true)?;
-            write_comment(&mut fptr, "The PSF in each image plane varies.")?;
-            write_comment(
-                &mut fptr,
+            header.set("CASAMBM", Value::Logical(true))?;
+            header.push_text("COMMENT", "The PSF in each image plane varies.")?;
+            header.push_text(
+                "COMMENT",
                 "Full beam information is stored in the second FITS extension.",
             )?;
-            write_comment(
-                &mut fptr,
+            header.push_text(
+                "COMMENT",
                 &format!(
                     "The value '{:e}' represents a NaN PSF in the beamtable.",
                     f32::MIN_POSITIVE
                 ),
             )?;
             for key in ["BMAJ", "BMIN", "BPA"] {
-                delete_key(&mut fptr, key)?;
+                header.remove(key);
             }
         }
 
         if let Some(bb) = self.bbox {
-            let crpix1 = key_f64(&mut fptr, "CRPIX1")?.unwrap_or(0.0);
-            let crpix2 = key_f64(&mut fptr, "CRPIX2")?.unwrap_or(0.0);
-            update_key_f64(&mut fptr, "CRPIX1", crpix1 - bb.ymin as f64)?;
-            update_key_f64(&mut fptr, "CRPIX2", crpix2 - bb.xmin as f64)?;
+            let crpix1 = header.get_f64("CRPIX1")?.unwrap_or(0.0);
+            let crpix2 = header.get_f64("CRPIX2")?.unwrap_or(0.0);
+            header.set("CRPIX1", Value::Float(crpix1 - bb.ymin as f64))?;
+            header.set("CRPIX2", Value::Float(crpix2 - bb.xmin as f64))?;
         }
 
-        let layout = extract_header_layout(&mut fptr, &dims)?;
-        Ok((layout, dims[..fi - 1].iter().product()))
+        Ok((header.to_bytes()?, dims[..fi - 1].iter().product()))
     }
 }
 
@@ -548,70 +552,76 @@ struct PlaneSource<'a> {
 }
 
 impl PlaneSource<'_> {
-    fn open(&self, i: usize) -> Result<FitsFile> {
-        let mut fptr = FitsFile::open(&self.files[i])?;
-        fptr.primary_hdu()?;
-        Ok(fptr)
+    fn ranges(&self, i: usize) -> Vec<Range<usize>> {
+        bbox_ranges(&self.headers[i].dims, self.bbox)
     }
 
-    fn ranges(&self, i: usize) -> Option<Vec<(usize, usize)>> {
-        self.bbox.map(|bb| bbox_ranges(&self.headers[i].dims, bb))
-    }
-
-    /// Channel `chan` decoded to `T`, with BLANK pixels and blank channels NaN.
-    fn read_float<T: Pixel + Float>(&self, chan: usize, buf: &mut Vec<T>) -> Result<()> {
-        let Some(i) = self.inputs[chan] else {
-            buf.clear();
-            buf.resize(self.plane_len, T::nan());
-            return Ok(());
-        };
-        let mut fptr = self.open(i)?;
-        // Only integer images need BLANK mapped; NaN checks slow float reads
-        let s = self.headers[i].storage;
-        let nulval = (s.bitpix > 0 && s.blank.is_some()).then(T::nan);
-        read_pixels(&mut fptr, self.ranges(i).as_deref(), nulval, buf)?;
-        if self.invalidate_zeros {
-            for v in buf.iter_mut().filter(|v| v.is_zero()) {
-                *v = T::nan();
+    /// Channel `chan` decoded to big-endian `T`, with BLANK pixels and blank
+    /// channels NaN.
+    fn read_float<T: Physical + Float + Pod>(&self, chan: usize, buf: &mut Vec<T>) -> Result<()> {
+        buf.clear();
+        buf.resize(self.plane_len, T::nan());
+        if let Some(i) = self.inputs[chan] {
+            // Only integer images need BLANK mapped; NaN checks slow float reads
+            let s = self.headers[i].storage;
+            let blank = match s.blank {
+                Some(_) if s.bitpix > 0 => Blank::Nan,
+                _ => Blank::Keep,
+            };
+            open_hdu(&self.files[i], 0)?.read_physical_into(
+                &Region::Box(self.ranges(i)),
+                blank,
+                buf,
+            )?;
+            if self.invalidate_zeros {
+                for v in buf.iter_mut().filter(|v| v.is_zero()) {
+                    *v = T::nan();
+                }
             }
         }
+        swap_to_be(buf);
         Ok(())
     }
 
-    /// Channel `chan` as stored, without BSCALE/BZERO applied.
-    fn read_raw<T: Pixel>(&self, chan: usize, buf: &mut Vec<T>) -> Result<()> {
+    /// The bytes of channel `chan` as stored, without BSCALE/BZERO applied.
+    fn read_raw(&self, chan: usize, buf: &mut Vec<u8>) -> Result<()> {
         let i = self.inputs[chan]
             .ok_or_else(|| FitsCubeError::ChannelMissing(format!("no input for channel {chan}")))?;
-        let mut fptr = self.open(i)?;
-        disable_scaling(&mut fptr)?;
-        read_pixels(&mut fptr, self.ranges(i).as_deref(), None, buf)?;
-        Ok(())
+        let fptr = FitsFile::open(&self.files[i])?;
+        read_stored(
+            &mut *open_input(&self.files[i])?,
+            fptr.parsed()?.primary(),
+            &self.ranges(i),
+            buf,
+        )
     }
 }
 
 /// Writes the header and the planes of a cube to `file`.
 struct CubeWriter<'a> {
     file: &'a File,
-    layout: &'a CubeLayout,
+    header: &'a [u8],
     n_chan: usize,
-    plane_len: usize,
+    plane_bytes: usize,
     pool: Option<&'a ThreadPool>,
     progress: bool,
 }
 
 impl CubeWriter<'_> {
-    /// Write each channel `c` as filled into a buffer by `read_plane(c, buf)`.
-    fn write<T: Pixel>(
+    /// Write each channel `c` as filled into a buffer by `read_plane(c, buf)`,
+    /// in the byte order it is stored in.
+    fn write<T: Pod + Send>(
         &self,
         read_plane: impl Fn(usize, &mut Vec<T>) -> Result<()> + Sync,
     ) -> Result<()> {
-        let plane_bytes = (self.plane_len * size_of::<T>()) as u64;
+        let plane_bytes = self.plane_bytes as u64;
+        let data_start = self.header.len() as u64;
         let data_len = plane_bytes * self.n_chan as u64;
-        write_at(self.file, &self.layout.header, 0)?;
+        write_at(self.file, self.header, 0)?;
         // Size the file without writing the data unit; the OS backs the gap
         // with zeros until the planes land
         self.file
-            .set_len(self.layout.datastart + data_len.div_ceil(FITS_BLOCK) * FITS_BLOCK)?;
+            .set_len(data_start + data_len.div_ceil(FITS_BLOCK) * FITS_BLOCK)?;
 
         let threads = self
             .pool
@@ -632,14 +642,13 @@ impl CubeWriter<'_> {
                             .pop()
                             .unwrap_or_default();
                         read_plane(chan, &mut buf)?;
-                        if buf.len() != self.plane_len {
+                        if size_of_val(buf.as_slice()) != self.plane_bytes {
                             return Err(FitsCubeError::ShapeMismatch(format!(
-                                "channel {chan} has {} pixels, but the cube expects {}",
-                                buf.len(),
-                                self.plane_len
+                                "channel {chan} has {} bytes, but the cube expects {}",
+                                size_of_val(buf.as_slice()),
+                                self.plane_bytes
                             )));
                         }
-                        swap_to_be(&mut buf);
                         tx.send((chan, buf)).map_err(|_| FitsCubeError::Cancelled)
                     })
                 });
@@ -653,8 +662,8 @@ impl CubeWriter<'_> {
                 bar
             });
             for (chan, buf) in rx {
-                let offset = self.layout.datastart + chan as u64 * plane_bytes;
-                write_at(self.file, as_bytes(&buf), offset)?;
+                let offset = data_start + chan as u64 * plane_bytes;
+                write_at(self.file, bytemuck::cast_slice(&buf), offset)?;
                 spare.lock().unwrap_or_else(|e| e.into_inner()).push(buf);
                 if let Some(bar) = &pb {
                     bar.inc(1);

@@ -4,13 +4,14 @@
 //! column (numpy axis 1, FITS NAXIS1).
 use std::path::{Path, PathBuf};
 
-use atfits_rs::raw::{Pixel, read_pixels};
-use fitsio::FitsFile;
+use fitsio_pure::compat::FitsFile;
+use fitsio_pure::image::{Blank, Physical, Region};
 use ndarray::ArrayView2;
 use num_traits::Float;
 use rayon::prelude::*;
 
 use crate::error::{FitsCubeError, Result};
+use crate::input::{open_hdu, plain_image};
 
 /// Pixel bounds of the finite data of a plane. Maxima are exclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,15 +83,8 @@ pub fn get_bounding_box_for_fits(
     invalidate_zeros: bool,
 ) -> Result<Option<BoundingBox>> {
     crate::combine::check_exists(path)?;
-    let mut fptr = FitsFile::open(path)?;
-    let hdu = fptr.primary_hdu()?;
-    let (dims, bitpix): (Vec<usize>, i64) = match &hdu.info {
-        fitsio::hdu::HduInfo::ImageInfo { shape, .. } => (
-            shape.iter().rev().copied().collect(),
-            hdu.read_key(&mut fptr, "BITPIX")?,
-        ),
-        _ => (vec![], 0),
-    };
+    let fptr = FitsFile::open(path)?;
+    let (bitpix, dims) = plain_image(fptr.parsed()?.primary())?;
     let squeezed: Vec<usize> = dims.iter().copied().filter(|&n| n != 1).collect();
     let [ncols, nrows] = squeezed[..] else {
         return Err(FitsCubeError::ShapeMismatch(format!(
@@ -99,21 +93,19 @@ pub fn get_bounding_box_for_fits(
         )));
     };
     if bitpix == -64 {
-        plane_box::<f64>(&mut fptr, (nrows, ncols), bitpix, invalidate_zeros)
+        plane_box::<f64>(path, (nrows, ncols), invalidate_zeros)
     } else {
-        plane_box::<f32>(&mut fptr, (nrows, ncols), bitpix, invalidate_zeros)
+        plane_box::<f32>(path, (nrows, ncols), invalidate_zeros)
     }
 }
 
-fn plane_box<T: Pixel + Float>(
-    fptr: &mut FitsFile,
+fn plane_box<T: Physical + Float>(
+    path: &Path,
     shape: (usize, usize),
-    bitpix: i64,
     invalidate_zeros: bool,
 ) -> Result<Option<BoundingBox>> {
-    let mut data = Vec::new();
     // BLANK pixels of an integer image are not data
-    read_pixels(fptr, None, (bitpix > 0).then(T::nan), &mut data)?;
+    let mut data: Vec<T> = open_hdu(path, 0)?.read_physical(&Region::Whole, Blank::Nan)?;
     if invalidate_zeros {
         for v in data.iter_mut().filter(|v| v.is_zero()) {
             *v = T::nan();

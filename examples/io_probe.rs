@@ -1,4 +1,4 @@
-//! I/O micro-probe: compare cfitsio section I/O against the raw seek + byteswap
+//! I/O micro-probe: compare fitsio-pure section I/O against the raw seek + byteswap
 //! + write that the Python `fitscube` uses, to see where the per-byte cost is.
 //!
 //! Run: `cargo run --release --example io_probe`
@@ -6,21 +6,15 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::time::Instant;
 
-use atfits_rs::{CubeElem, create_cube_open};
-use fitsio::FitsFile;
-use fitsio::images::{ImageDescription, ImageType};
+use fitsio_pure::compat::FitsFile;
+use fitsio_pure::compat::images::{ImageDescription, ImageType};
 
 const NCHAN: usize = 400;
 const SIZE: usize = 512;
 
-fn datastart(path: &str) -> i64 {
-    let mut f = FitsFile::open(path).unwrap();
-    f.primary_hdu().unwrap();
-    let (mut hs, mut ds, mut de, mut status) = (0i64, 0i64, 0i64, 0);
-    unsafe {
-        fitsio::sys::ffghad(f.as_raw(), &mut hs, &mut ds, &mut de, &mut status);
-    }
-    ds
+fn datastart(path: &str) -> usize {
+    let f = FitsFile::open(path).unwrap();
+    f.parsed().unwrap().hdus[0].data_start
 }
 
 fn main() {
@@ -50,22 +44,27 @@ fn main() {
     let plane: Vec<f32> = (0..plane_elems).map(|i| i as f32 * 0.001).collect();
 
     // Pre-build the cube skeleton (final dims), closed.
-    let dims = vec![SIZE, SIZE, NCHAN];
-    drop(create_cube_open(&template, &cube, -32, &dims).unwrap());
+    let desc = ImageDescription {
+        data_type: ImageType::Float,
+        dimensions: &[NCHAN, SIZE, SIZE],
+    };
+    let new = FitsFile::create(&cube).with_custom_primary(&desc);
+    drop(new.overwrite().open().unwrap());
     let ds = datastart(cube.to_str().unwrap());
     println!("datastart = {ds} bytes; plane = {plane_bytes} bytes; {NCHAN} planes\n");
 
-    // ── WRITE A: cfitsio write_section, single open handle ──────────────────
+    // ── WRITE A: compat write_section, single open handle ───────────────────
     let t = Instant::now();
     {
-        let mut f = FitsFile::edit(cube.to_str().unwrap()).unwrap();
-        f.primary_hdu().unwrap();
+        let mut f = FitsFile::edit_in_place(&cube).unwrap();
+        let hdu = f.primary_hdu().unwrap();
         for c in 0..NCHAN {
             let start = c * plane_elems;
-            f32::write_section(&mut f, start, start + plane_elems, &plane).unwrap();
+            hdu.write_section(&mut f, start, start + plane_elems, &plane)
+                .unwrap();
         }
     }
-    println!("WRITE cfitsio write_section : {:?}", t.elapsed());
+    println!("WRITE compat write_section  : {:?}", t.elapsed());
 
     // ── WRITE B: raw seek + big-endian swap + write, single fd (Python-style) ─
     let t = Instant::now();
@@ -84,15 +83,15 @@ fn main() {
     }
     println!("WRITE raw seek+swap+write   : {:?}", t.elapsed());
 
-    // ── READ A: cfitsio read_image, open-per-plane (as the combine readers did) ──
+    // ── READ A: compat read_image, open-per-plane ───────────────────────────
     let t = Instant::now();
     let mut sink = 0.0f32;
     for _ in 0..NCHAN {
-        let mut f = FitsFile::open(template.to_str().unwrap()).unwrap();
-        let v: Vec<f32> = f32::read_full(&mut f).unwrap();
+        let f = FitsFile::open(&template).unwrap();
+        let v: Vec<f32> = f.primary_hdu().unwrap().read_image(&f).unwrap();
         sink += v[0];
     }
-    println!("READ  cfitsio read_image    : {:?}", t.elapsed());
+    println!("READ  compat read_image     : {:?}", t.elapsed());
 
     // ── READ B: raw read + big-endian swap, open-per-plane ──────────────────
     let tds = datastart(template.to_str().unwrap());

@@ -4,12 +4,11 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use atfits_rs::{
-    Pixel, as_bytes, disable_scaling, extract_header_layout, image_bitpix, image_shape, key_f64,
-    key_i64, key_string, read_pixels, swap_to_be, update_key_f64, update_key_logical,
-    write_history,
-};
-use fitsio::FitsFile;
+use bytemuck::Pod;
+use fitsio_pure::compat::FitsFile;
+use fitsio_pure::hdu::HduInfo;
+use fitsio_pure::image::{Blank, Physical, Region, serialize_image};
+use fitsio_pure::value::Value;
 use flate2::Compression;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
@@ -17,9 +16,10 @@ use rayon::prelude::*;
 
 use crate::combine::{in_pool, write_at};
 use crate::error::{FitsCubeError, Result};
-use crate::header::plain_header;
+use crate::header::{image_header, keep_card, key};
+use crate::input::open_hdu;
 use crate::partial::{partial_file, same_file};
-use crate::pixels::{NullValue, with_pixel_type};
+use crate::pixels::swap_to_be;
 use crate::tile::{
     TileCodec, TileSettings, copy_other_hdus, has_compressed_hdu, image_kind, tile_compress,
 };
@@ -261,92 +261,96 @@ pub fn decompress_cube(cube: &Path, opts: &DecompressOptions) -> Result<PathBuf>
 
 /// Write the tile-compressed image in `cube` to `output` as a plain primary image.
 fn untile_cube(cube: &Path, output: &Path) -> Result<()> {
-    let mut fptr = FitsFile::open(cube)?;
-    let index = crate::tile::compressed_hdu(&mut fptr)?
+    let fptr = FitsFile::open(cube)?;
+    let hdus = &fptr.parsed()?.hdus;
+    let (index, bitpix, dims) = hdus
+        .iter()
+        .enumerate()
+        .find_map(|(i, hdu)| match &hdu.info {
+            HduInfo::CompressedImage {
+                zbitpix, znaxes, ..
+            } => Some((i, *zbitpix, znaxes)),
+            _ => None,
+        })
         .ok_or_else(|| FitsCubeError::NotTileCompressed(cube.to_path_buf()))?;
-    fptr.hdu(index)?;
 
-    let bitpix = image_bitpix(&mut fptr)?;
-    let dims = image_shape(&mut fptr)?;
-
-    let mut header = plain_header(&mut fptr, bitpix, &dims)?;
+    let image = fptr.hdu(index)?;
+    let string = |name: &str| key::<String>(&fptr, &image, name);
+    let keep = |name: &str| keep_card(name, bitpix);
+    let mut header = image_header(bitpix, dims, &fptr, &image, keep)?;
+    if bitpix > 0
+        && let Some(blank) = key(&fptr, &image, "ZBLANK")?
+    {
+        header.set("BLANK", Value::Integer(blank))?;
+    }
     // Quantised tiles always carry a scale, whatever the dithering
-    let n_fields = key_i64(&mut fptr, "TFIELDS")?.unwrap_or(0);
+    let n_fields = key::<i64>(&fptr, &image, "TFIELDS")?.unwrap_or(0);
     let mut quantised = false;
     for i in 1..=n_fields {
-        quantised |= key_string(&mut fptr, &format!("TTYPE{i}"))?.as_deref() == Some("ZSCALE");
+        quantised |= string(&format!("TTYPE{i}"))?.as_deref() == Some("ZSCALE");
     }
     if quantised {
         let mut noisebit = None;
         for i in 1..10 {
-            if key_string(&mut fptr, &format!("ZNAME{i}"))?.as_deref() == Some("NOISEBIT") {
-                noisebit = key_f64(&mut fptr, &format!("ZVAL{i}"))?;
+            if string(&format!("ZNAME{i}"))?.as_deref() == Some("NOISEBIT") {
+                noisebit = key::<f64>(&fptr, &image, &format!("ZVAL{i}"))?;
             }
         }
-        let codec = key_string(&mut fptr, "ZCMPTYPE")?.unwrap_or_default();
-        update_key_logical(&mut header, "FCLOSSY", true)?;
+        let codec = string("ZCMPTYPE")?.unwrap_or_default();
+        header.set("FCLOSSY", Value::Logical(true))?;
         if let Some(level) = noisebit {
-            update_key_f64(&mut header, "FCQLEVEL", level)?;
+            header.set("FCQLEVEL", Value::Float(level))?;
         }
         let level = noisebit.map_or_else(|| "None".to_string(), |l| format!("{l:?}"));
-        write_history(
-            &mut header,
+        header.push_text(
+            "HISTORY",
             &format!(
                 "fitscube: decompressed from lossy {codec}, quantize level {level}. Values are not the originals."
             ),
         )?;
     }
-    let layout = extract_header_layout(&mut header, &dims)?;
-
-    drop(fptr);
+    let header = header.to_bytes()?;
 
     let out = File::create(output)?;
-    write_at(&out, &layout.header, 0)?;
+    write_at(&out, &header, 0)?;
+    let data_start = header.len() as u64;
     let data_len = dims.iter().product::<usize>() as u64 * bitpix.unsigned_abs() / 8;
     // Sized up front, so the planes can land in any order and the padding is zeros
-    out.set_len(layout.datastart + data_len.div_ceil(2880) * 2880)?;
-    with_pixel_type!(
-        bitpix,
-        write_planes(cube, index, &dims, &out, layout.datastart)
-    )?;
+    out.set_len(data_start + data_len.div_ceil(2880) * 2880)?;
+    match bitpix {
+        -32 => write_planes::<f32>(cube, index, dims, &out, data_start)?,
+        -64 => write_planes::<f64>(cube, index, dims, &out, data_start)?,
+        // Decoded in one go: only the whole image can be read without BSCALE
+        // and BZERO applied
+        _ => {
+            let pixels = open_hdu(cube, index)?.read_image()?;
+            write_at(&out, &serialize_image(&pixels), data_start)?;
+        }
+    }
     out.sync_all()?;
 
     copy_other_hdus(cube, output, &[0, index])
 }
 
 /// Decompress every plane of HDU `index` of `cube` into the data unit of
-/// `out`, at `datastart`, across threads.
-fn write_planes<T: Pixel + NullValue>(
+/// `out`, at `data_start`, across threads.
+fn write_planes<T: Physical + Pod + Send>(
     cube: &Path,
     index: usize,
     dims: &[usize],
     out: &File,
-    datastart: u64,
+    data_start: u64,
 ) -> Result<()> {
     let n_planes: usize = dims[2.min(dims.len())..].iter().product();
-    let plane_bytes = (dims[..2.min(dims.len())].iter().product::<usize>() * size_of::<T>()) as u64;
-    // Read-only opens get their own CFITSIO handle, so threads can share a file
+    let plane_len = dims[..2.min(dims.len())].iter().product();
     (0..n_planes).into_par_iter().try_for_each_init(
-        || None,
-        |state: &mut Option<(FitsFile, Vec<T>)>, plane| -> Result<()> {
-            let (fptr, buf) = match state {
-                Some(state) => state,
-                None => {
-                    let mut fptr = FitsFile::open(cube)?;
-                    fptr.hdu(index)?;
-                    disable_scaling(&mut fptr)?;
-                    state.insert((fptr, Vec::new()))
-                }
-            };
-            let mut ranges: Vec<(usize, usize)> = dims.iter().map(|&n| (0, n)).collect();
-            let mut rest = plane;
-            for (axis, &n) in dims.iter().enumerate().skip(2) {
-                ranges[axis] = (rest % n, rest % n + 1);
-                rest /= n;
-            }
-            read_pixels(fptr, Some(&ranges), T::null_value(), buf)?;
+        || vec![T::zeroed(); plane_len],
+        |buf, plane| -> Result<()> {
+            // Blank pixels were made NaN when their tile was decoded
+            open_hdu(cube, index)?.read_physical_into(&Region::Plane(plane), Blank::Keep, buf)?;
             swap_to_be(buf);
-            write_at(out, as_bytes(buf), datastart + plane as u64 * plane_bytes)?;
+            let offset = (plane * size_of_val(buf.as_slice())) as u64;
+            write_at(out, bytemuck::cast_slice(buf), data_start + offset)?;
             Ok(())
         },
     )
