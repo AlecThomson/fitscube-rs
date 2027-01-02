@@ -21,7 +21,8 @@ use crate::header::plain_header;
 use crate::partial::{partial_file, same_file};
 use crate::pixels::{NullValue, with_pixel_type};
 use crate::tile::{
-    TileCodec, TileSettings, copy_other_hdus, has_compressed_hdu, image_kind, tile_compress,
+    TileCodec, TileSettings, copy_other_hdus, has_compressed_hdu, image_kind, init_dither,
+    tile_compress,
 };
 
 /// How to compress a cube.
@@ -305,6 +306,7 @@ fn untile_cube(cube: &Path, output: &Path) -> Result<()> {
     let data_len = dims.iter().product::<usize>() as u64 * bitpix.unsigned_abs() / 8;
     // Sized up front, so the planes can land in any order and the padding is zeros
     out.set_len(layout.datastart + data_len.div_ceil(2880) * 2880)?;
+    init_dither()?;
     with_pixel_type!(
         bitpix,
         write_planes(cube, index, &dims, &out, layout.datastart)
