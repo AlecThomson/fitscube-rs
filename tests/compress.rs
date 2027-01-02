@@ -441,6 +441,33 @@ fn compress_and_decompress_cli() {
     assert!(same(&read_image(&path, 0), &data));
 }
 
+/// CFITSIO fills its dither table on first use, so every run is a new process.
+#[test]
+fn decompressed_pixels_do_not_depend_on_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cube.fits");
+    write_noise_cube(&path, &[64, 64, 64]);
+    let compressed = compress_cube(&path, &options(CompressMethod::TileRice)).unwrap();
+    let decompress = |threads: &str| {
+        let out = dir.path().join("out.fits");
+        let status = Command::new(env!("CARGO_BIN_EXE_fitscubers"))
+            .env("RAYON_NUM_THREADS", threads)
+            .arg("decompress")
+            .arg(&compressed)
+            .arg("--overwrite")
+            .arg("--output")
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::read(&out).unwrap()
+    };
+    let expected = decompress("1");
+    for run in 0..20 {
+        assert!(decompress("8") == expected, "run {run} differs");
+    }
+}
+
 #[test]
 fn table_header_never_grows_past_its_placeholder() {
     // Blanks only in the last plane, and every header length up to a whole
