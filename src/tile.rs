@@ -54,6 +54,18 @@ unsafe extern "C" {
     fn fits_rcomp(a: *mut c_int, nx: c_int, c: *mut u8, clen: c_int, nblock: c_int) -> c_int;
 }
 
+/// Fill CFITSIO's shared table of random numbers. Call this before threads
+/// dither tiles: CFITSIO uses the table as soon as it is allocated, even if
+/// another thread is still filling it.
+pub(crate) fn init_dither() -> Result<()> {
+    if unsafe { fits_init_randoms() } != 0 {
+        return Err(FitsCubeError::Atfits(
+            "CFITSIO could not set up its dither table".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// How the tiles are compressed.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TileCodec {
@@ -309,12 +321,7 @@ pub(crate) fn tile_compress(
         }
     };
     if matches!(settings.codec, TileCodec::Rice1 { .. }) {
-        // Fills CFITSIO's shared table of random numbers, before threads race to
-        if unsafe { fits_init_randoms() } != 0 {
-            return Err(FitsCubeError::Atfits(
-                "CFITSIO could not set up its dither table".into(),
-            ));
-        }
+        init_dither()?;
     }
     let table = TableHeader {
         source: &source,
