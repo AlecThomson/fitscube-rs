@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -638,7 +639,9 @@ def _write_noise_cube(path: Path, shape=(2, 5, 40, 48)) -> np.ndarray:
     return data
 
 
-def _compress_both(tmp_path: Path, method: str) -> tuple[Path, Path, np.ndarray]:
+def _compress_both(
+    tmp_path: Path, method: Literal["tile-gzip", "tile-rice"]
+) -> tuple[Path, Path, np.ndarray]:
     """The same cube compressed by fitscube and fitscube_rs."""
     outputs = []
     for name, compress in (
